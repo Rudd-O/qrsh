@@ -1,0 +1,8 @@
+# Rust client recipe (doc/specs/Specification of qrsh.md, section 4.1
+# / section 6.1).
+# The static link is forced by
+# RUSTFLAGS (-C target-feature=+crt-static), which links the host glibc
+# statically; every build host must therefore carry the glibc-static
+# archives (section 6.1, Appendix B).  
+[target.'cfg(all())']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,515 @@
+//! remote_suite.rs — the spec section 5.5 local cases
+//! T1..T7b plus the supplemental p10 channel-loss spin regression.
+//! The remote role is driven over a pair of
+//! pipes that stand in for the qrexec channel; the handshake is the
+//! section 3.3 boot traffic; frames are injected on the remote's
+//! stdin and read back from its stdout; the channel is closed
+//! (EOF) to end the session -- exactly what a qrexec-client-vm proxy
+//! would do.  The launch is the DIRECT executable form (`qrsh -s
+//! -d`, no trailing tokens); per-case assertions and the timing
+//! contracts (< 2 s for T3/T4/psn/tsig/p10) are the spec's (§5.5).
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{
+    binary_dir, cmdline_of, comm_of, drive_remote, enc, has_close, kill_pg, kill_pid, s,
+    split_confirmation, streamed, Action, DriveOpts, Frame, CASE_TIMEOUT as DRIVET,
+};
+
+// psn: what a remote `ps` must show mid-session (spec section 5.5,
+// the native pin -- the launch form IS the minimal form, and the
+// session command does not ride argv at all, in-channel, section
+// 3.3):
+//   /proc/<pid>/cmdline == `qrsh -s -d` (byte-exact -- the command
+//       is invisible to `ps`, no rewritten text either)
+//   /proc/<pid>/comm    == `qrsh`, the pinned runtime identity
+//       (section 4.2; the kernel 15-char `comm` budget is not
+//       involved -- the name fits, no truncation)
+const PSN_CMDLINE: &[u8] = b"qrsh\0-s\0-d\0";
+const PSN_COMM: &[u8] = b"qrsh";
+
+/// The probe case builder: the command block length is the NUL-joined
+/// block's length (the probe's handshake strictness: the exec reply
+/// must be the `ExecAck`, asserted per case below, as the probe's
+/// run() raised on a refused reply).
+fn basic(cmd: &[&str], actions: Vec<Action>) -> DriveOpts {
+    let block = enc(cmd);
+    DriveOpts {
+        block_len: block.len() as u32,
+        block: Some(block),
+        actions,
+        deadline: DRIVET,
+        argv: None,
+        env: None,
+        stderr_pipe: false,
+        on_spawn: None,
+    }
+}
+
+fn reply_ok(r: &common::DriveRes, ctx: &str) {
+    assert_eq!(
+        r.exec_reply,
+        Some(20),
+        "{ctx}: exec reply — the ExecAck (remote refused or channel dead)?"
+    );
+}
+
+fn frames_of(r: &common::DriveRes, ctx: &str) -> (u16, Vec<Frame>) {
+    split_confirmation(&r.raw)
+        .map_err(|e| format!("{ctx}: {e}"))
+        .unwrap()
+}
+
+/// The wire-method orphan tidy (spec section 4.6): the case command
+/// reports the survivor's pid on stream 1 (`echo $$` for t2's own
+/// loop, `echo $!` for t3's grand-child tail) -- the remote exits
+/// when the session child dies, so the survivor is still mid-life at
+/// tidy time.  It may be fully up, still becoming (the forked child
+/// carries this case's own command until its first execve, and inside
+/// the kernel's execve window `/proc/<pid>/cmdline` reads empty), or
+/// already gone (t3's tail writes its cannot-open line to the channel
+/// stderr a hair after the remote exits, and that write EPIPEs
+/// (SIGPIPE) once the remote's read ends are closed -- the coin has
+/// both sides).  Only a confirmed identity -- the survivor's own
+/// settled or freshly-spawned cmdline, re-verified against the live
+/// /proc entry -- is ever signalled; a number a foreign process is
+/// carrying is never touched, and past the settle window an
+/// unconfirmed number means, in practice, there is nothing left to
+/// tidy (the survivor's number is reusable only once it is gone).
+/// The stop is a group signal when the survivor leads its own
+/// process group (the remote setsid's every session child, so that
+/// is exactly the case that reported its own shell): the group is
+/// closed to outsiders, and it also stops the loop's in-flight
+/// `sleep 0.1`, which a bare process kill would orphan for the
+/// fraction of a second it had left.  A group member (t3's
+/// grand-child) is stopped as a process.
+fn tidy_reported_pid(frames: &[Frame], settled_cmdline: &[u8], spawned_cmdline: &[u8], ctx: &str) {
+    let pid: u32 = streamed(&frames, 1)
+        .split(|&b| b == b'\n')
+        .find_map(|line| std::str::from_utf8(line).ok().and_then(|l| l.parse().ok()))
+        .unwrap_or_else(|| panic!("{ctx}: the case never reported its survivor's pid on stream 1"));
+    let ours = |cl: &[u8]| cl == settled_cmdline || cl == spawned_cmdline;
+    for tick in 0..5 {
+        if tick > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match cmdline_of(pid) {
+            // gone, or an un-reaped zombie (empty cmdline): nothing
+            // left to tidy -- init reaps the zombie, the stray is dead
+            None => return,
+            Some(cl) if ours(cl.as_slice()) => {
+                // the orphan is alive under one of its own cmdlines:
+                // stop it (SIGTERM's default disposition kills it in
+                // either phase, so the stray never materialises)
+                if leads_own_group(pid) {
+                    let _ = kill_pg(pid, libc::SIGTERM);
+                } else {
+                    let _ = kill_pid(pid, libc::SIGTERM);
+                }
+                return;
+            }
+            // unconfirmed this tick: still becoming, or a number an
+            // unrelated process carries -- look again
+            _ => {}
+        }
+    }
+}
+
+/// Whether `pid` leads its own process group: field 5 of
+/// `/proc/<pid>/stat` (pgrp) equals the pid itself.  The remote
+/// setsid's every session child, so a reported survivor is a group
+/// leader only when its case reported its own session shell; a
+/// grand-child is a member of the leader's group.
+fn leads_own_group(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // field 2 (comm) is parenthesised and may contain spaces:
+        // the pgrp field is the third token after the last ')'
+        Ok(stat) => {
+            stat.rsplit(')')
+                .next()
+                .and_then(|rest| rest.split_whitespace().nth(2))
+                .and_then(|f| f.parse::<u32>().ok())
+                == Some(pid)
+        }
+        // the entry vanished between the cmdline check and this
+        // read: fall back to the process signal (a no-op)
+        Err(_) => false,
+    }
+}
+
+// T1: both streams, both close frames, stream identity.  The margin
+// before eof is what makes the child's exit win the race against the
+// channel EOF  --  rc is then the child's status (0), not P6's 1.
+#[test]
+fn t1_streams_and_closes() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "echo OUT0; echo ERR1 >&2; exit 0"],
+        vec![Action::Sleep(s(0.5)), Action::Eof],
+    ))
+    .expect("drive t1");
+    reply_ok(&r, "t1");
+    let (ret, frames) = frames_of(&r, "t1");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(r.rc, 0, "rc {}", r.rc);
+    assert!(
+        streamed(&frames, 0).windows(5).any(|w| w == b"OUT0\n"),
+        "missing stdout payload"
+    );
+    assert!(
+        streamed(&frames, 1).windows(5).any(|w| w == b"ERR1\n"),
+        "missing stderr payload"
+    );
+    assert!(
+        !streamed(&frames, 1).windows(4).any(|w| w == b"OUT0"),
+        "stdout leaked to stream 1"
+    );
+    assert!(
+        !streamed(&frames, 0).windows(4).any(|w| w == b"ERR1"),
+        "stderr leaked to stream 0"
+    );
+    assert!(has_close(&frames, 0), "missing stream-0 close frame");
+    assert!(has_close(&frames, 1), "missing stream-1 close frame");
+    // no data (or second close) may follow a stream's close frame
+    let mut closed: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    for f in &frames {
+        assert!(
+            !closed.contains(&f.stream),
+            "frame after close on stream {}",
+            f.stream
+        );
+        if !f.active {
+            closed.insert(f.stream);
+        }
+    }
+}
+
+// T2: the stream-1 lane is gone (the signal removal, §4.3.6): a
+// stream-1 data frame at the remote is discarded silently, never a
+// signal delivery  --  the injected frame is the retired signal-relay
+// frame (u16-BE signum), and if the
+// remote delivered it the trap would write GOTINT to stderr.  The
+// channel-EOF end (rc 1) is intact.  The command's leading
+// `echo $$` is this case's own pid probe for the orphan tidy below
+// (ordinary child stderr on stream 1, not the discarded inbound lane).
+#[test]
+fn t2_inbound_stream1_discarded() {
+    let cmd = [
+        "bash",
+        "-c",
+        "echo $$ >&2; trap \"echo GOTINT >&2\" INT; while :; do sleep 0.1; done",
+    ];
+    let r = drive_remote(basic(
+        &cmd,
+        vec![
+            Action::Sleep(s(0.5)),
+            Action::Io(1, vec![0, 2]), // stream 1: the relay frame
+            Action::Sleep(s(1.0)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t2");
+    reply_ok(&r, "t2");
+    let (ret, frames) = frames_of(&r, "t2");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(r.rc, 1, "channel-EOF path must return 1, got {}", r.rc);
+    assert!(
+        !streamed(&frames, 1).windows(7).any(|w| w == b"GOTINT\n"),
+        "inbound stream-1 frame must be discarded, not delivered"
+    );
+    // tidy the orphan: the loop outlives the channel-EOF by design
+    // (spec 9.2 -- the remote never kills its child); its pid is the
+    // `echo $$` probe line on stream 1 -- the loop never execs, so
+    // its settled and spawned cmdlines are the same
+    let ours = enc(&cmd);
+    tidy_reported_pid(&frames, &ours, &ours, "t2");
+}
+
+// T3: THE INCIDENT in its minimal form  --  a grand-child (tail) pins
+// the output pipes yet the session must end in < 2 s with rc 5.  The
+// command's `echo $!` is this case's own pid probe for the orphan
+// tidy below (the grand-child tail outlives the child by design).
+#[test]
+fn t3_incident() {
+    let cmd = [
+        "bash",
+        "-c",
+        "echo start; tail -F /nonexistent & echo $! >&2; exit 5",
+    ];
+    let r = drive_remote(basic(&cmd, vec![Action::Sleep(s(0.5)), Action::Eof])).expect("drive t3");
+    reply_ok(&r, "t3");
+    let (ret, frames) = frames_of(&r, "t3");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc, 5,
+        "child status must survive abandonment, got {}",
+        r.rc
+    );
+    assert!(r.dt < 2.0, "incident regression: {:.2} s too slow", r.dt);
+    // tidy the orphan: the grand-child tail outlives the child's
+    // death by design (spec 9.2); its pid is the `echo $!` probe line
+    // on stream 1 -- the forked child carries this case's command
+    // until its execve, so both identities are accepted
+    tidy_reported_pid(
+        &frames,
+        b"tail\0-F\0/nonexistent\0",
+        enc(&cmd).as_slice(),
+        "t3",
+    );
+}
+
+// T4: the incident's late keystroke  --  input frame races the
+// child's death; either written (P9 per-sink) or dropped, never
+// fatal.  (Margin trimmed to 1.0 s so the < 2 s contract stays
+// measurable.)
+#[test]
+fn t4_late_keystroke() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "exit 9"],
+        vec![
+            Action::Io(0, vec![b'x', b'\n']),
+            Action::Sleep(s(1.0)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t4");
+    reply_ok(&r, "t4");
+    let (ret, _frames) = frames_of(&r, "t4");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(r.rc, 9, "rc {}", r.rc);
+    assert!(
+        r.dt < 2.0,
+        "late keystroke must not stall the end: {:.2} s",
+        r.dt
+    );
+}
+
+// T5: keyboard input round-trip
+#[test]
+fn t5_keyboard_roundtrip() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "read line; echo got-$line"],
+        vec![
+            Action::Io(0, b"hello\n".to_vec()),
+            Action::Sleep(s(0.5)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t5");
+    reply_ok(&r, "t5");
+    let (ret, frames) = frames_of(&r, "t5");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(r.rc, 0, "rc {}", r.rc);
+    assert!(
+        streamed(&frames, 0)
+            .windows(10)
+            .any(|w| w == b"got-hello\n"),
+        "keyboard round-trip"
+    );
+}
+
+// T6: chunking under MAX_MUX_READ  --  no frame loss over many
+// frames.  The drain in the driver keeps the channel flowing during
+// the margin; the channel must stay open until the child has fully
+// finished.
+#[test]
+fn t6_chunking() {
+    let r = drive_remote(basic(
+        &[
+            "bash",
+            "-c",
+            "for i in $(seq 1 20000); do echo line-$i; done",
+        ],
+        vec![Action::Sleep(s(3.0)), Action::Eof],
+    ))
+    .expect("drive t6");
+    reply_ok(&r, "t6");
+    let (ret, frames) = frames_of(&r, "t6");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(r.rc, 0, "rc {}", r.rc);
+    let payload = streamed(&frames, 0);
+    assert_eq!(
+        payload.windows(5).filter(|w| *w == b"line-").count(),
+        20000,
+        "frame loss over {} bytes",
+        payload.len()
+    );
+}
+
+// T7: spawn failure  --  the confirmation carries the code, not the
+// process exit (which is 0 and irrelevant to the master)
+#[test]
+fn t7_spawn_failure() {
+    let r = drive_remote(basic(&["/nonexistent-binary"], vec![Action::Eof])).expect("drive t7");
+    reply_ok(&r, "t7");
+    let (ret, frames) = frames_of(&r, "t7");
+    assert_eq!(ret, 127, "expected 127 confirmation, got {ret}");
+    assert!(
+        frames.is_empty(),
+        "no frames expected after a 127 confirmation"
+    );
+    assert_eq!(
+        r.rc, 0,
+        "spawn-failure process exit should be 0, got {}",
+        r.rc
+    );
+}
+
+// T7b: stream-0 close frame (Ctrl-D analog): cat must exit on EOF
+// and the death wake must end the session BEFORE the channel EOF
+#[test]
+fn t7b_stream0_close() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "cat"],
+        vec![
+            Action::Io(0, vec![b'd', b'a', b't', b'a', b'\n']),
+            Action::Close(0),
+            Action::Sleep(s(1.0)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t7b");
+    reply_ok(&r, "t7b");
+    let (ret, frames) = frames_of(&r, "t7b");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc, 0,
+        "expected the child's 0, got {} (P6 instead of P5?)",
+        r.rc
+    );
+    assert!(
+        streamed(&frames, 0).windows(5).any(|w| w == b"data\n"),
+        "cat echo missing"
+    );
+}
+
+// tsig: THE STATUS CONVENTION (spec section 4.7 status note; local
+// pin of T9/T13 without Qubes): a child that dies BY SIGNAL must be
+// reported to the caller as the shell convention 128+signum --
+// converted at the tool's single exit boundary.  137 == 128 + SIGKILL.
+#[test]
+fn tsig_status_convention() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "kill -9 $$"],
+        vec![Action::Sleep(s(0.5)), Action::Eof],
+    ))
+    .expect("drive tsig");
+    reply_ok(&r, "tsig");
+    let (ret, _frames) = frames_of(&r, "tsig");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc, 137,
+        "signal-killed child must report 128+9 (137), got {}",
+        r.rc
+    );
+    assert!(
+        r.dt < 2.0,
+        "child death must end the session fast: {:.2} s",
+        r.dt
+    );
+}
+
+// p10: the P10 channel-write-failure spin regression.  The driver
+// drops the channel's read end at 0.1 s -- before the child starts
+// emitting -- so the remote's sends EPIPE mid-stream (channel_dead
+// set) while its stdin stays open forever (no channel EOF for the
+// remote).  The session must still end: the child's output is
+// drained (discarded), the child exits, and P5 wins with the
+// child's status  --  never a spin (the 30 s watchdog proves the
+// "never" half).
+#[test]
+fn p10_channel_loss_spin() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "sleep 0.2; seq 1 40000; sleep 0.5"],
+        vec![Action::Sleep(s(0.1)), Action::Abort],
+    ))
+    .expect("drive p10");
+    reply_ok(&r, "p10");
+    // frames are not asserted: the raw capture can be truncated
+    // mid-frame at the abort, so only the spawn report's code (first
+    // byte — the clean report is lengthless) and the end path are
+    // checked.
+    let report = if r.raw.len() >= 1 {
+        r.raw[0]
+    } else {
+        panic!("p10: raw capture empty: no spawn report at all")
+    };
+    assert_eq!(report, 21, "spawn report {report}, expected the clean 21");
+    assert_eq!(r.rc, 0, "child status must win the end (P5), got {}", r.rc);
+    assert!(
+        r.dt < 2.0,
+        "channel loss must not stall the end: {:.2} s",
+        r.dt
+    );
+}
+
+// psn: what a local `ps` sees on the remote mid-session (spec
+// section 5.5): the launch IS the minimal form, and the session
+// command does not ride argv at all (in-channel, section 3.3), so
+// the case pins the native short identity -- /proc/<pid>/cmdline
+// must read exactly `qrsh -s -d` (the command is invisible to `ps`)
+// and /proc/<pid>/comm the pinned name `qrsh`.  The case launches
+// the bare argv[0] the helper's `exec -a` delivers; the remote
+// outlives the child so the driver gets a window to read the memory.
+#[test]
+fn psn_process_identity() {
+    let captured = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+    let cap = Arc::clone(&captured);
+    let mut opts = basic(
+        &["bash", "-c", "sleep 1"],
+        vec![Action::Sleep(s(1.5)), Action::Eof],
+    );
+    opts.argv = Some(vec!["qrsh".to_string(), "-s".to_string(), "-d".to_string()]);
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    opts.env = Some(vec![(
+        "PATH".to_string(),
+        format!("{}:{}", binary_dir().display(), old_path),
+    )]);
+    opts.on_spawn = Some(Box::new(move |pid: u32| {
+        let end = std::time::Instant::now() + s(2.0);
+        loop {
+            match (cmdline_of(pid), comm_of(pid)) {
+                (Some(cl), Some(mut c)) => {
+                    while c.last().map(|b| b.is_ascii_whitespace()).unwrap_or(false) {
+                        c.pop();
+                    }
+                    let mut g = cap.lock().unwrap();
+                    *g = (cl.clone(), c.clone());
+                    if cl.as_slice() == PSN_CMDLINE && c.as_slice() == PSN_COMM {
+                        return;
+                    }
+                }
+                _ => return, // remote gone; keep what we saw
+            }
+            if std::time::Instant::now() >= end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }));
+    let r = drive_remote(opts).expect("drive psn");
+    reply_ok(&r, "psn");
+    let (ret, _frames) = frames_of(&r, "psn");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    let guard = captured.lock().unwrap();
+    let (cl, comm) = (&guard.0, &guard.1);
+    assert_eq!(
+        cl,
+        PSN_CMDLINE,
+        "remote cmdline must read exactly {:?}, got {:?}",
+        &PSN_CMDLINE[..80],
+        &cl[..cl.len().min(80)]
+    );
+    assert_eq!(
+        comm, PSN_COMM,
+        "remote comm must read {PSN_COMM:?}, got {comm:?}"
+    );
+    assert_eq!(r.rc, 0, "rc {}", r.rc);
+    assert!(
+        r.dt < 2.0,
+        "psn must stay inside the incident budget: {:.2} s",
+        r.dt
+    );
+}

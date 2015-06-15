@@ -1,0 +1,40 @@
+# Cargo package `qrsh` — the threadless shell bridge (the spec:
+# doc/specs/Main specification.md, section 5.1).
+#
+# Dependency surface (spec section 1.3 goal 5 / section 5.4): std + libc and nothing else.
+# The crate manifest declares the 0.2 series; the committed Cargo.lock
+# pins the exact version for the repo builds (0.2.174), while the mock-
+# jail RPM build (qrsh.spec, cargo-rpm-macros) resolves the range
+# against the distro's crate registry.  The command codec (raw
+# NUL-joined bytes, the §3.3 in-channel handshake) and the syslog
+# emulation are in-tree (argv.rs, log.rs), so the remote end's
+# execution surface is this one reviewed source tree plus one build
+# input.
+[package]
+name = "qrsh"
+version = "0.1.0"
+edition = "2021"
+description = "Remote shell execution for Qubes OS — one binary, master and remote roles"
+license = "LGPL-2.0-or-later"
+
+[dependencies]
+libc = "0.2"   # the one dependency; the build pins it (Cargo.lock: 0.2.174)
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+# The section 4.7 choice, declared deliberately: unwind, NOT abort.  A
+# catch-with-abort build would bypass the single status-conversion point
+# and hand the caller a raw signal status without the documented boundary.
+panic = "unwind"
+
+# Test plumbing, part of tests/ (consciously outside the crate's
+# production surface -- production QA (spec section 5.3) scans src/
+# and the [profile] sections only): the local master-side suites
+# need the fake qrexec channel as a
+# binary target, one role re-executed per session.
+[[bin]]
+name = "fake-qrsh-proxy"
+path = "tests/fake_proxy/bin.rs"

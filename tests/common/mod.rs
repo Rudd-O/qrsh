@@ -1,0 +1,1076 @@
+//! Shared driver and observation helpers for the Rust test suites
+//! under tests/ (spec sections 5.5/5.3).
+//!
+//! Same wire codec as the crate itself (section 3.3/3.4/3.5), the
+//! same per-case margins, and the same observation
+//! conventions: raw /proc scans, wall-time journal windows, the
+//! ephemeral-tree filesystem snapshot.  The remote-role harness
+//! speaks the section 3.3 handshake on its own pipes and rides the
+//! action schedule over the channel in one poll-bounded loop; the
+//! master-side harness runs the fake-proxy lane (tests/fake_proxy.rs)
+//! and waits on process chains.
+//!
+//! Driver I/O mirrors the crate's own single-threaded shape: one
+//! poll(2) per wake on the channel path, no time-bound tricks beyond
+//! the case watchdogs, no thread-per-socket machinery of its own
+//! (the two small drainers below keep the master's own output pipes
+//! flowing while the case thread judges the chain).
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const IDENT_REMOTE: &str = "qrsh.remote";
+pub const SIZE_BUDGET: u64 = 1_572_864; // spec section 5.4: 1.5 MiB
+/// The per-case hard ceiling of the driver: it only guards the
+/// driver itself against a regress-to-hang implementation, so it
+/// never has to beat a real session.
+pub const CASE_TIMEOUT: Duration = Duration::from_secs(30);
+
+static LANE_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// The artifact cargo built for THIS invocation (the same profile the
+/// `make client` recipe installs): every driver points at it, so a
+/// `cargo test` needs no build step first.
+pub fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_qrsh")
+}
+
+pub fn binary_dir() -> PathBuf {
+    Path::new(binary())
+        .parent()
+        .map(Path::to_path_buf)
+        .expect("binary parent")
+}
+
+pub fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Wall seconds since the UNIX epoch (the journal-window clock).
+pub fn now_wall() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as f64 + d.subsec_micros() as f64 / 1e6)
+        .unwrap_or(0.0)
+}
+
+/// The probes' float-second margins, as a Duration.
+pub fn s(x: f64) -> Duration {
+    Duration::from_secs_f64(x)
+}
+
+// ------------------------------------------------------------------
+// the fake-proxy lane (the local stand-in for the real proxy)
+// ------------------------------------------------------------------
+
+pub fn fake_proxy_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_fake-qrsh-proxy")
+}
+
+/// One private lane per call: a directory under target/ (deliberately
+/// OUT of the ephemeral trees the section 5.5 snapshot diff scans --
+/// /tmp, /var/tmp, /run/user/$EUID; the lanes are test machinery, not
+/// session residue) carrying the fake proxy installed as
+/// `qrexec-client-vm`, the name the master resolves through PATH.
+/// Lanes are numbered per process, so suites and cases running in
+/// parallel do not share one.
+pub fn fake_lane() -> PathBuf {
+    let n = LANE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let lane = repo_root()
+        .join("target")
+        .join(format!("fakelanes-{}-{n}", std::process::id()));
+    fs::create_dir_all(&lane).expect("create the fake lane");
+    fs::copy(fake_proxy_bin(), lane.join("qrexec-client-vm")).expect("stage the fake proxy");
+    lane
+}
+
+/// Environment for a session that must reach the fake proxy: the
+/// lane first on PATH, plus any
+/// opt-in hooks (BSH_FAKE_CAPTURE / BSH_FAKE_TAMPER).  `lane = None`
+/// runs against the inherited environment (the Qubes matrix).
+pub fn env_for(lane: Option<&Path>, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if let Some(lane) = lane {
+        let old = std::env::var("PATH").unwrap_or_default();
+        v.push(("PATH".to_string(), format!("{}:{}", lane.display(), old)));
+    }
+    for (k, value) in extra {
+        v.push((k.to_string(), value.to_string()));
+    }
+    v
+}
+
+// ------------------------------------------------------------------
+// master-side plumbing (M1..M5, L1..L3, and the Qubes matrix)
+// ------------------------------------------------------------------
+
+/// Spawn the master and return it mid-session.  `base` is the binary
+/// argv (normally the one pinned artifact), `flags` the
+/// master's own switches, then `<vm>` and the remote command (the
+/// section 1.2 direct-exec form: no flag bounces the command to
+/// another carrier; the command rides the channel, not the argv).
+pub struct Master {
+    pub child: Child,
+    pub stdin: Option<std::process::ChildStdin>,
+}
+
+pub fn start_master(
+    lane: Option<&Path>,
+    base: &[String],
+    flags: &[&str],
+    vm: &str,
+    cmd: &[&str],
+    extra: &[(&str, &str)],
+    stdin_data: Option<&[u8]>,
+    keep_stdin: bool,
+) -> Master {
+    let argv: Vec<&str> = base
+        .iter()
+        .map(|s| s.as_str())
+        .chain(flags.iter().copied())
+        .chain(std::iter::once(vm))
+        .chain(cmd.iter().copied())
+        .collect();
+    let mut child = Command::new(&base[0])
+        .args(&argv[1..])
+        .envs(env_for(lane, extra))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn master");
+    let mut stdin = child.stdin.take();
+    if let (Some(data), Some(w)) = (stdin_data, stdin.as_mut()) {
+        use std::io::Write;
+        w.write_all(data).expect("stdin write");
+        w.flush().expect("stdin flush");
+    }
+    if !keep_stdin {
+        stdin = None; // Ctrl-D semantics: the lane goes away
+    }
+    Master { child, stdin }
+}
+
+impl Master {
+    /// The master's own pid (the /proc observations key off it).
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+/// One full master session: devnull stdin, both output pipes drained
+/// concurrently, collect until exit or deadline.  Returns
+/// `(rc, out, err, t0, t1)` with t0/t1 WALL seconds bracketing the
+/// flight (the section 5.5 window clocks).
+pub fn run_master(
+    bin: Option<&[String]>,
+    lane: Option<&Path>,
+    flags: &[&str],
+    vm: &str,
+    cmd: &[&str],
+    extra: &[(&str, &str)],
+    deadline: Duration,
+) -> (i32, Vec<u8>, Vec<u8>, f64, f64) {
+    let t0 = now_wall();
+    let base: Vec<String> = bin
+        .map(|b| b.to_vec())
+        .unwrap_or_else(|| vec![binary().to_string()]);
+    let argv: Vec<&str> = base
+        .iter()
+        .map(|s| s.as_str())
+        .chain(flags.iter().copied())
+        .chain(std::iter::once(vm))
+        .chain(cmd.iter().copied())
+        .collect();
+    let mut child = Command::new(&base[0])
+        .args(&argv[1..])
+        .envs(env_for(lane, extra))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the master");
+    let out_pipe = child.stdout.take().expect("stdout pipe");
+    let err_pipe = child.stderr.take().expect("stderr pipe");
+    let do_ = drain_into(out_pipe);
+    let de = drain_into(err_pipe);
+    if !wait_exited(&mut child, deadline) {
+        let out = do_.join().ok().unwrap_or_default();
+        let err = de.join().ok().unwrap_or_default();
+        return (-1, out, err, t0, now_wall());
+    }
+    let status = child.wait().expect("reap the master");
+    let out = do_.join().ok().unwrap_or_default();
+    let err = de.join().ok().unwrap_or_default();
+    (status_code(&status), out, err, t0, now_wall())
+}
+
+/// One read-to-end over a pipe off the case thread (the master-side
+/// drainers keep the session's own output flowing while the chain is
+/// judged).
+fn drain_into<P: Read + Send + 'static>(pipe: P) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut v = Vec::new();
+        let mut pipe = pipe;
+        let _ = pipe.read_to_end(&mut v);
+        v
+    })
+}
+
+/// Collect the master's stdout/stderr until it exits (or the
+/// deadline, in which case the session is torn down and Err).
+pub fn harvest(m: &mut Master, deadline: Duration) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    let out_pipe = m.child.stdout.take().expect("stdout pipe");
+    let err_pipe = m.child.stderr.take().expect("stderr pipe");
+    let dt = drain_into(out_pipe);
+    let de = drain_into(err_pipe);
+    if !wait_exited(&mut m.child, deadline) {
+        let _ = m.child.kill();
+        let _ = m.child.wait();
+        let _ = dt.join();
+        let _ = de.join();
+        return Err(format!(
+            "harvest deadline {:?}: the master did not return",
+            deadline
+        ));
+    }
+    let status = m.child.wait().expect("reap master");
+    let out = dt.join().ok().unwrap_or_default();
+    let err = de.join().ok().unwrap_or_default();
+    Ok((status_code(&status), out, err))
+}
+
+/// Poll-reap a child within the deadline (true on natural exit,
+/// false after a SIGKILL at the deadline).
+fn wait_exited(child: &mut Child, deadline: Duration) -> bool {
+    let end = Instant::now() + deadline;
+    loop {
+        if child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|_| true)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn status_code(s: &ExitStatus) -> i32 {
+    s.code()
+        .unwrap_or_else(|| s.signal().map(|sig| 128 + sig).unwrap_or(1))
+}
+
+/// Block until the master has consumed its confirmation phase or
+/// died: not directly observable, so poll for the exit (the
+/// immediate-death class) and give a generous margin otherwise (the
+/// far side is programmed and up).
+pub fn wait_for_confirmation_done(m: &mut Master, deadline: Duration) -> Option<i32> {
+    let t0 = Instant::now();
+    loop {
+        if let Some(s) = m.child.try_wait().ok().flatten() {
+            return Some(status_code(&s));
+        }
+        if t0.elapsed() > Duration::from_secs_f64(2.0) {
+            return None; // the far side is programmed and up
+        }
+        thread::sleep(Duration::from_millis(100));
+        if t0.elapsed() >= deadline {
+            return None;
+        }
+    }
+}
+
+/// Send bytes then give the chain time to deliver them.
+pub fn keystroke(m: &mut Master, data: &[u8], margin: Duration) {
+    use std::io::Write;
+    let w = m.stdin.as_mut().expect("keystroke: stdin was closed");
+    w.write_all(data).expect("keystroke write");
+    w.flush().expect("keystroke flush");
+    thread::sleep(margin);
+}
+
+// ------------------------------------------------------------------
+// /proc observation (scan /proc, read stat/cmdline/exe raw)
+// ------------------------------------------------------------------
+
+pub fn find_child_of(pid: u32) -> Option<u32> {
+    let entry = fs::read_dir("/proc").ok()?;
+    for d in entry.flatten() {
+        let s = d.file_name().to_string_lossy().into_owned();
+        if !s.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let stat = match fs::read_to_string(format!("/proc/{s}/stat")) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let fields = stat[close + 1..].split_whitespace().collect::<Vec<_>>();
+        if fields.len() > 1 && fields[1].parse::<u32>().ok() == Some(pid) {
+            return s.parse().ok();
+        }
+    }
+    None
+}
+
+pub fn cmdline_of(pid: u32) -> Option<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/cmdline")).ok()
+}
+
+pub fn comm_of(pid: u32) -> Option<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/comm")).ok()
+}
+
+pub fn readlink_exe(pid: u32) -> Option<String> {
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+pub fn proc_alive(pid: u32) -> bool {
+    Path::new(format!("/proc/{pid}").as_str()).exists()
+}
+
+pub fn kill_pid(pid: u32, sig: i32) {
+    let _ = unsafe { libc::kill(pid as i32, sig) };
+}
+
+/// Signal every member of the process group led by `pgid`
+/// (killpg(2)).  A group the test's own session child led with
+/// setsid is closed to outsiders (setpgid(2) can only move a
+/// process into its own or its parent's group), so such a group
+/// contains only the test's artifacts -- and, unlike a bare process
+/// signal, it also stops the loop's in-flight children.
+pub fn kill_pg(pgid: u32, sig: i32) {
+    let _ = unsafe { libc::killpg(pgid as i32, sig) };
+}
+
+/// Belt-and-brace sweep: stop the remnants a session left behind,
+/// under their EXACT cmdline (never pkill-by-name -- the suite's
+/// local-artifact hygiene, e.g. the `sleep 300` orphans).  Every
+/// exact match is signalled.
+pub fn scavenge_cmdline(cmdline: &[u8], sig: i32) -> Vec<u32> {
+    let entry = match fs::read_dir("/proc") {
+        Ok(e) => e,
+        _ => return Vec::new(),
+    };
+    let self_pid = std::process::id();
+    let mut hit = Vec::new();
+    for d in entry.flatten() {
+        let s = d.file_name().to_string_lossy().into_owned();
+        if !s.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let pid = match s.parse() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if pid != self_pid && cmdline_of(pid).as_deref() == Some(cmdline) {
+            kill_pid(pid, sig);
+            hit.push(pid);
+        }
+    }
+    hit
+}
+
+/// Wait for the master's child to be the fileless remote role
+/// (`qrsh -s`): the helper finished mktemp/head/wc and exec'd the
+/// artifact over the proxy's stdio.  Returns `(pid, exe-link)` or
+/// None on timeout.
+pub fn wait_remote_ready(
+    master_pid: u32,
+    want_cmdline: &[u8],
+    deadline: Duration,
+) -> Option<(u32, Option<String>)> {
+    let end = Instant::now() + deadline;
+    while Instant::now() < end {
+        if let Some(c) = find_child_of(master_pid) {
+            if cmdline_of(c).as_deref() == Some(want_cmdline) {
+                return Some((c, readlink_exe(c)));
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// Wait until the master's descendant chain is `levels` deep (the
+/// remote role alive means its spawn-then-confirm handshake is done),
+/// then a short grace so the confirmation reaches the master's
+/// parser; returns the level-1 pid (the proxy) or None.
+pub fn wait_proxy_chain(master_pid: u32, levels: usize, deadline: Duration) -> Option<u32> {
+    let end = Instant::now() + deadline;
+    while Instant::now() < end {
+        let mut deeper = find_child_of(master_pid);
+        for _ in 0..levels.saturating_sub(1) {
+            match deeper {
+                Some(d) => deeper = find_child_of(d),
+                None => break,
+            }
+        }
+        if deeper.is_some() {
+            thread::sleep(Duration::from_millis(100));
+            return find_child_of(master_pid);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+// ------------------------------------------------------------------
+// section 5.5: the wall-time journal windows (local machine)
+// ------------------------------------------------------------------
+
+/// The local wall date of a unix timestamp (host zone, whole
+/// seconds) — the journal window's time-argument format.
+pub fn wall_stamp(t: f64) -> String {
+    let secs = t as i64;
+    Command::new("date")
+        .args(["-d", &format!("@{secs}"), "+%Y-%m-%d %H:%M:%S"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn run_capped(bin: &str, args: &[&str], timeout: Duration) -> Option<(i32, Vec<u8>)> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let out_pipe = child.stdout.take()?;
+    let t = drain_into(out_pipe);
+    if !wait_exited(&mut child, timeout) {
+        let _ = t.join();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    let out = t.join().ok().unwrap_or_default();
+    Some((status_code(&status), out))
+}
+
+/// Lines of one SYSLOG_IDENTIFIER in a wall-time window.  None when
+/// the journal is not queryable at all (the SKIP class, section 5.5:
+/// report SKIP, never fail, when it is unreadable from the test user;
+/// the hard enforcement stays with the in-VM run).
+pub fn journal_lines(ident: &str, since: f64, until: f64) -> Option<Vec<String>> {
+    let since = wall_stamp(since);
+    let until = wall_stamp(until);
+    let (rc, out) = run_capped(
+        "journalctl",
+        &[
+            "-t",
+            ident,
+            "--since",
+            since.as_str(),
+            "--until",
+            until.as_str(),
+            "--no-pager",
+            "-q",
+            "-o",
+            "short",
+        ],
+        Duration::from_secs(25),
+    )?;
+    if rc != 0 {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(String::from)
+            .collect(),
+    )
+}
+
+/// `journal_lines` retried over a bounded grace: the window is judged
+/// by wall time, but it can be judged before it settles (journald may
+/// be a short flush behind the session's last dgram, and a later
+/// flight's -d lines can leak into the padded window when the guard
+/// loses the load race), so the window must settle before it is
+/// trusted.  None is preserved as the unreadable class (the documented
+/// SKIP path); a window lacking the marker at the deadline is
+/// returned as-is, so a genuinely incomplete set fails exactly as it
+/// would without the grace.
+pub fn wait_journal_lines(
+    ident: &str,
+    since: f64,
+    until: f64,
+    deadline: Duration,
+    marker: Option<&str>,
+    min_count: usize,
+) -> Option<Vec<String>> {
+    let end = Instant::now() + deadline;
+    loop {
+        let cur = journal_lines(ident, since, until);
+        let settled = match &cur {
+            None => {
+                return None;
+            }
+            Some(lines) => {
+                let marker_hit = marker.map_or(false, |m| lines.iter().any(|l| l.contains(m)));
+                marker_hit || lines.len() >= min_count
+            }
+        };
+        if settled || Instant::now() >= end {
+            return cur;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+// ------------------------------------------------------------------
+// section 5.5: the filesystem snapshot (deterministic test)
+// ------------------------------------------------------------------
+
+pub fn uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+/// `path inode` line set under the ephemeral trees the helper may
+/// stage into (/run/user/$EUID first, then /tmp, /var/tmp -- spec
+/// section 3.2.2).
+pub fn fs_snapshot() -> HashSet<String> {
+    let mut lines = HashSet::new();
+    let uid_dir = format!("/run/user/{}", uid());
+    for d in ["/tmp", "/var/tmp", uid_dir.as_str()] {
+        if let Ok(output) = Command::new("find")
+            .args([d, "-xdev", "-printf", "%p %i\n"])
+            .output()
+        {
+            for l in String::from_utf8_lossy(&output.stdout).lines() {
+                if !l.is_empty() {
+                    lines.insert(l.to_string());
+                }
+            }
+        }
+    }
+    lines
+}
+
+// ------------------------------------------------------------------
+// the channel codec (section 3.5 frame shape, section 3.3 handshake)
+// ------------------------------------------------------------------
+
+/// One `!HbIx` frame (section 3.5.1): stream u16 BE, active i8,
+/// payload len u32 BE, one pad byte.
+pub fn frame(stream: u16, active: bool, payload: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&stream.to_be_bytes());
+    b.push(if active { 1 } else { 0 });
+    b.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    b.push(0); // the 8th header byte (pad)
+    b.extend_from_slice(payload);
+    b
+}
+
+pub struct Frame {
+    pub stream: u16,
+    pub active: bool,
+    pub payload: Vec<u8>,
+}
+
+/// The framed spawn report at the front of `raw` (section 3.3: it
+/// leaves after the exec reply, before any session frame): the
+/// lengthless clean report (code `21`) or the fault report (code
+/// `22` + u32-BE payload len + u16-BE code + msg).  Returns the
+/// report code (0 for clean), the message's start offset, and the
+/// frame's end offset; None when the report is absent or truncated
+/// at the cut.
+fn spawn_report_head(raw: &[u8]) -> Option<(u16, usize, usize)> {
+    match raw.first()? {
+        21 => Some((0, 1, 1)), // clean: no message
+        22 => {
+            if raw.len() < 5 {
+                return None;
+            }
+            let n = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
+            if raw.len() < 5 + n || n < 2 {
+                return None;
+            }
+            Some((u16::from_be_bytes([raw[5], raw[6]]), 7, 5 + n))
+        }
+        _ => None,
+    }
+}
+
+/// Strip the framed spawn report off the front of the lane (strict:
+/// a complete clean or fault report, per `spawn_report_head`), then
+/// demux the whole frame stream.  Any torn frame is a driver failure
+/// -- the accumulator contract (spec section 3.5.4) makes it
+/// impossible unless the implementation regressed.
+pub fn split_confirmation(raw: &[u8]) -> Result<(u16, Vec<Frame>), String> {
+    let (ret, _msg, end) = spawn_report_head(raw).ok_or_else(|| {
+        format!(
+            "no complete spawn report ({} bytes: {:?})",
+            raw.len(),
+            &raw[..raw.len().min(64)]
+        )
+    })?;
+    demux_frames(&raw[end..])
+        .map(|frames| (ret, frames))
+        .map_err(|e| format!("frame lane after the spawn report: {e}"))
+}
+
+fn demux_frames(raw: &[u8]) -> Result<Vec<Frame>, String> {
+    let mut frames = Vec::new();
+    let mut body = raw;
+    while !body.is_empty() {
+        if body.len() < 8 {
+            return Err(format!(
+                "truncated frame header: {:?}",
+                &body[..body.len().min(32)]
+            ));
+        }
+        let stream = u16::from_be_bytes(body[0..2].try_into().unwrap());
+        let active = body[2] != 0;
+        let ln = u32::from_be_bytes(body[3..7].try_into().unwrap()) as usize;
+        let total = 8 + if active { ln } else { 0 };
+        if body.len() < total {
+            return Err(format!(
+                "truncated frame body (stream {stream}, active {active})"
+            ));
+        }
+        frames.push(Frame {
+            stream,
+            active,
+            payload: body[8..total].to_vec(),
+        });
+        body = &body[total..];
+    }
+    Ok(frames)
+}
+
+/// The payload probe's lenient parse (its `drive`): the spawn
+/// report only if complete, the frames stopping at a partial tail.
+pub fn split_lenient(raw: &[u8]) -> (Option<(u16, Vec<u8>)>, Vec<Frame>) {
+    let mut frames = Vec::new();
+    let mut body = raw;
+    let conf = match spawn_report_head(raw) {
+        None => None,
+        Some((code, msg_start, end)) => {
+            let msg = raw[msg_start..end].to_vec();
+            body = &raw[end..];
+            Some((code, msg))
+        }
+    };
+    while body.len() >= 8 {
+        let stream = u16::from_be_bytes(body[0..2].try_into().unwrap());
+        let active = body[2] != 0;
+        let ln = u32::from_be_bytes(body[3..7].try_into().unwrap()) as usize;
+        let plen = if active { ln } else { 0 };
+        if 8 + plen > body.len() {
+            break; // partial frame at the cut
+        }
+        frames.push(Frame {
+            stream,
+            active,
+            payload: body[8..8 + plen].to_vec(),
+        });
+        body = &body[8 + plen..];
+    }
+    (conf, frames)
+}
+
+pub fn streamed(frames: &[Frame], n: u16) -> Vec<u8> {
+    let mut b = Vec::new();
+    for f in frames {
+        if f.active && f.stream == n {
+            b.extend_from_slice(&f.payload);
+        }
+    }
+    b
+}
+
+pub fn has_close(frames: &[Frame], n: u16) -> bool {
+    frames.iter().any(|f| f.stream == n && !f.active)
+}
+
+/// The NUL-joined command block (section 3.3): each argument's raw
+/// bytes plus its terminating NUL.
+pub fn enc(cmd: &[&str]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for a in cmd {
+        b.extend_from_slice(a.as_bytes());
+        b.push(0);
+    }
+    b
+}
+
+// ------------------------------------------------------------------
+// the remote-role channel harness (probe/payload_fidelity ports):
+// speak the section 3.3 handshake on raw pipes, then ride the action
+// schedule over the channel
+// ------------------------------------------------------------------
+
+pub enum Action {
+    Io(u16, Vec<u8>),
+    Close(u16),
+    Sleep(Duration),
+    /// Close the channel (the peer went away), then keep draining
+    /// until the remote exits.
+    Eof,
+    /// Close the channel's READ end mid-stream without closing its
+    /// write end: the remote's next channel write EPIPEs (P10), but
+    /// its stdin never sees EOF.
+    Abort,
+}
+
+pub struct DriveRes {
+    pub rc: i32,
+    pub raw: Vec<u8>,
+    /// Session time: from the handshake round-trip to the child's
+    /// reaping -- the full remote lifetime.
+    pub dt: f64,
+    /// The exec reply (the remote's one lengthless frame after the
+    /// `ExecRequest`: 20 = the command was accepted, 19 = refused);
+    /// None if the channel EOF'd before it.
+    pub exec_reply: Option<u8>,
+    /// The remote's stderr (one line per refusal, section 3.3).
+    pub err: Vec<u8>,
+}
+
+pub struct DriveOpts {
+    /// The command block length in the `ExecRequest` frame header
+    /// (u32 BE), usually `enc(cmd).len()`.
+    pub block_len: u32,
+    /// The `ExecRequest` payload (the NUL-joined command block) — or
+    /// None to write NO payload bytes: the frame carries the code
+    /// and the length only (the empty-block class, and the capacity
+    /// gate, which fires before a payload byte would move).
+    pub block: Option<Vec<u8>>,
+    pub actions: Vec<Action>,
+    pub deadline: Duration,
+    /// Replacement argv (the psn case launches under the bare `qrsh`
+    /// name the helper's `exec -a` delivers); None is the pinned
+    /// direct-exec form `[qrsh, -s, -d]`, no trailing tokens.
+    pub argv: Option<Vec<String>>,
+    /// Environment prepended sector-style (the psn case points PATH
+    /// at the artifact's own directory so argv[0] resolves bare).
+    pub env: Option<Vec<(String, String)>>,
+    /// Capture the remote's stderr (one line per refusal, section
+    /// 4.8); false is the probe's DEVNULL form.
+    pub stderr_pipe: bool,
+    /// Called once with the remote's pid after spawn (the psn case
+    /// watches /proc/<pid> mid-session).
+    pub on_spawn: Option<Box<dyn FnOnce(u32)>>,
+}
+
+/// One channel read, ONE ~10 ms tick per call (the probe's
+/// `select(..., 0.01)` cadence): the call returns on data, on EOF,
+/// or with TimedOut after a single quiet poll window.  The CALLER
+/// owns the rhythm: every returned tick is a chance to run the
+/// action schedule and the case deadline, so a silent pipe can never
+/// wedge the session (EINTR is retried in place -- it is not a tick).
+fn chan_read(fd: &OwnedFd, buf: &mut [u8], deadline: &Instant) -> std::io::Result<usize> {
+    use std::io::ErrorKind;
+    let raw = fd.as_fd().as_raw_fd();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "channel deadline"));
+        }
+        let ms = (left.as_millis().min(10) as i32).clamp(1, 10);
+        let mut pfd = [libc::pollfd {
+            fd: raw,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let r = unsafe { libc::poll(pfd.as_mut_ptr(), 1, ms) };
+        if r == 0 {
+            // one quiet tick: yield to the caller's action schedule
+            // (the probe's select 0.01 cadence)
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "quiet tick"));
+        }
+        if r < 0 {
+            if unsafe { *libc::__errno_location() } == libc::EINTR {
+                continue;
+            }
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = unsafe { libc::read(raw, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn chan_write(fd: &OwnedFd, mut buf: &[u8]) -> std::io::Result<()> {
+    let raw = fd.as_fd().as_raw_fd();
+    while !buf.is_empty() {
+        let n = unsafe { libc::write(raw, buf.as_ptr() as *const libc::c_void, buf.len()) };
+        if n >= 0 {
+            buf = &buf[n as usize..];
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn read_one_byte(fd: &OwnedFd, deadline: &Instant) -> Option<u8> {
+    use std::io::ErrorKind;
+    let mut b = [0u8; 1];
+    loop {
+        match chan_read(fd, &mut b, deadline) {
+            Ok(n) if n >= 1 => return Some(b[0]),
+            Ok(_) => return None, // EOF before the byte
+            Err(e) if e.kind() == ErrorKind::TimedOut => {} // quiet tick: keep waiting
+            Err(_) => return None, // channel dead
+        }
+    }
+}
+
+/// Speak the section 3.3 handshake against the remote role on our own
+/// pipes, then ride `actions`.  The channel is drained continuously
+/// while actions are pending -- a real proxy never stops reading -- so
+/// pipe buffers never wedge the session; once the channel reads EOF
+/// (the remote exited), the case is done.  `dt` starts AFTER the
+/// handshake round-trips, so it is the session's own time.
+/// Mark every fd the session carries CLOEXEC before spawn: Rust
+/// inherits the whole parent fd table across fork; without this
+/// the remote keeps a copy of the driver's channel ends, and
+/// neither channel-EOF path in the harness can fire.
+fn cloexec(fd: &OwnedFd) {
+    let raw = fd.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(raw, libc::F_GETFD);
+        if fl >= 0 {
+            let _ = libc::fcntl(raw, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
+    use std::io::pipe;
+    let (r_in, w_in) = pipe().map_err(|e| format!("pipe: {e}"))?;
+    let (r_out, w_out) = pipe().map_err(|e| format!("pipe: {e}"))?;
+    let (r_in, w_in) = (OwnedFd::from(r_in), OwnedFd::from(w_in));
+    let (r_out, w_out) = (OwnedFd::from(r_out), OwnedFd::from(w_out));
+    let argv: Vec<String> = opts
+        .argv
+        .clone()
+        .unwrap_or_else(|| vec![binary().to_string(), "-s".to_string(), "-d".to_string()]);
+    cloexec(&r_in);
+    cloexec(&w_in);
+    cloexec(&r_out);
+    cloexec(&w_out);
+    let mut c = Command::new(&argv[0]);
+    c.args(&argv[1..]);
+    if let Some(env) = &opts.env {
+        c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    // channel stdin:  us -> remote ;  channel stdout: remote -> us
+    c.stdin(Stdio::from(r_in));
+    c.stdout(Stdio::from(w_out));
+    if opts.stderr_pipe {
+        c.stderr(Stdio::piped());
+    } else {
+        c.stderr(Stdio::null());
+    }
+    let mut child = c.spawn().map_err(|e| format!("spawn remote: {e}"))?;
+    let pid = child.id();
+    if let Some(h) = opts.on_spawn {
+        h(pid);
+    }
+    let derr = if opts.stderr_pipe {
+        let err_pipe = child.stderr.take().expect("stderr pipe");
+        Some(drain_into(err_pipe))
+    } else {
+        None
+    };
+
+    // From here the channel is only the two ends we hold: w_in (the
+    // lane we write on) and r_out (the lane we read); the other ends
+    // are inside the child.  Option-held so the eof/abort actions
+    // can close one.
+    let mut rw: Option<OwnedFd> = Some(w_in);
+    let mut ro: Option<OwnedFd> = Some(r_out);
+
+    let deadline = Instant::now() + opts.deadline;
+    // the handshake (synchronous boot traffic on the channel before
+    // the frame lane exists): the lengthless `Ready` frame (the
+    // remote proves it is on the lane), the full `ExecRequest` frame
+    // (code + u32-BE block length + the promised bytes) in one
+    // write, the exec reply — a lengthless `ExecAck` (accepted) or
+    // `ExecNAK` (refused).
+    let readiness = read_one_byte(
+        ro.as_ref().ok_or("drive: channel already closed")?,
+        &deadline,
+    )
+    .ok_or("readiness: channel EOF before the byte")?;
+    const READINESS: u8 = 17; // the readiness frame code (spec 3.3 a)
+    if readiness != READINESS {
+        return Err(format!(
+            "readiness: byte {readiness} (expected {READINESS})"
+        ));
+    }
+    let mut request = Vec::with_capacity(5 + opts.block.as_ref().map_or(0, Vec::len));
+    request.push(18); // the ExecRequest frame code
+    request.extend_from_slice(&opts.block_len.to_be_bytes());
+    if let Some(block) = &opts.block {
+        request.extend_from_slice(block);
+    }
+    chan_write(rw.as_ref().ok_or("drive: channel already closed")?, &request)
+        .map_err(|e| format!("exec request write: {e}"))?;
+    let exec_reply = read_one_byte(
+        ro.as_ref().ok_or("drive: channel already closed")?,
+        &deadline,
+    )
+    .ok_or("exec reply: channel EOF before the byte")?;
+
+    // schedule: each non-sleep action's start time derived from the
+    // sleeps that precede it; executed by deadline, so ordering holds
+    // without per-action rescheduling state
+    let t0 = Instant::now();
+    let mut sched: Vec<(Instant, usize)> = Vec::new();
+    let mut off = Duration::ZERO;
+    for (i, act) in opts.actions.iter().enumerate() {
+        match act {
+            Action::Sleep(d) => off += *d,
+            _ => sched.push((t0 + off, i)),
+        }
+    }
+    let mut si = 0usize;
+    let mut eof = false;
+    let mut reaped: Option<ExitStatus> = None;
+    let mut aborted = false;
+    let mut acc: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 128 * 1024];
+    loop {
+        // 1) drain whatever the remote already sent, POLLIN-gated so a
+        //    silent pipe yields a poll timeout, not a block
+        if !aborted {
+            let ro = ro.as_ref().ok_or("drive: read end already closed")?;
+            match chan_read(ro, &mut chunk, &deadline) {
+                Ok(0) => break, // EOF: the remote exited, case done
+                Ok(n) => acc.extend_from_slice(&chunk[..n]),
+                Err(_) => {} // poll timeout: fall through to the actions
+            }
+        }
+        // 2) run every action whose start time has come
+        let now = Instant::now();
+        while si < sched.len() && sched[si].0 <= now {
+            match &opts.actions[sched[si].1] {
+                Action::Io(n, payload) => {
+                    chan_write(
+                        rw.as_ref().ok_or("drive: eof already announced")?,
+                        &frame(*n, true, payload),
+                    )
+                    .map_err(|e| format!("io frame: {e}"))?;
+                }
+                Action::Close(n) => {
+                    chan_write(
+                        rw.as_ref().ok_or("drive: eof already announced")?,
+                        &frame(*n, false, &[]),
+                    )
+                    .map_err(|e| format!("close frame: {e}"))?;
+                }
+                Action::Eof => eof = true,
+                Action::Abort => {
+                    // close the read end only after the spawn report
+                    // is captured whole, so the raw capture always
+                    // starts with it (the remote sends it right after
+                    // the exec reply: one lengthless byte for the
+                    // clean report, 5 + n for the fault report)
+                    let mut small = [0u8; 8];
+                    use std::io::ErrorKind as Ek;
+                    while spawn_report_head(&acc).is_none() {
+                        match chan_read(
+                            ro.as_ref().ok_or("drive: abort with no read end")?,
+                            &mut small,
+                            &deadline,
+                        ) {
+                            Ok(0) => break,
+                            Ok(n) => acc.extend_from_slice(&small[..n]),
+                            Err(e) if e.kind() == Ek::TimedOut => {} // tick: keep waiting
+                            Err(_) => break,
+                        }
+                    }
+                    aborted = true;
+                    ro = None;
+                }
+                Action::Sleep(_) => {}
+            }
+            si += 1;
+        }
+        if eof {
+            rw = None; // channel EOF (the peer went away)
+        } else if aborted && si >= sched.len() {
+            break; // nothing left to send; wait on the child
+        }
+        // the channel lane can only reach EOF when the last writer
+        // dies -- in this harness that IS the remote itself (its
+        // session child never inherits the channel: the remote's own
+        // child-stdio discipline).  Reaping the child is the honest
+        // "session over" signal; a leaked end held by the driver's
+        // own Child bookkeeping may keep the pipe open past it, so
+        // we do not block on channel EOF -- the drain below only
+        // matters while the remote is alive and can still send.
+        if reaped.is_none() {
+            if let Some(s) = child.try_wait().ok().flatten() {
+                reaped = Some(s);
+                break;
+            }
+        }
+        if now >= deadline {
+            let _ = child.kill();
+            return Err(format!(
+                "drive deadline {:?}: the session regressed to a hang",
+                opts.deadline
+            ));
+        }
+    }
+    let status = match reaped {
+        Some(s) => s,
+        None => {
+            // channel EOF led (an orphan held the lane): reap now
+            if !wait_exited(&mut child, CASE_TIMEOUT) {
+                return Err(format!("drive: child did not exit within {CASE_TIMEOUT:?}"));
+            }
+            child.wait().expect("reap child")
+        }
+    };
+    let rc = status_code(&status);
+    let err = derr
+        .map(|d| d.join().ok().unwrap_or_default())
+        .unwrap_or_default();
+    Ok(DriveRes {
+        rc,
+        raw: acc,
+        dt: t0.elapsed().as_secs_f64(),
+        exec_reply: Some(exec_reply),
+        err,
+    })
+}
