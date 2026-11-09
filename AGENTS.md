@@ -1,0 +1,54 @@
+# AGENTS.md — qrsh
+
+One statically linked Rust binary, two roles: **master** (calling side, spawns
+`qrexec-client-vm <vm> qubes.VMShell`) and **remote** (called side, runs
+fileless from the artifact the master streams over the channel). The normative
+spec is `doc/specs/Main specification.md`; source comments cite its sections,
+and spec + README must match shipped behavior (definition of done, spec §5.6).
+
+## Commands
+
+- `make client` — release build **plus** artifact checks: static-link check
+  (`file`), 1.5 MiB size-budget check, build-log line. Use this, not bare
+  `cargo build --release`, when producing the artifact.
+- `make test` — builds the release artifact, then `cargo test --release`.
+  Plain `cargo test` (debug) works for all local suites.
+- One suite / one case: `cargo test --test <suite> <name-filter>`. Suites:
+  `pattern_qa`, `remote_suite`, `master_suite`, `payload_fidelity`,
+  `bootstrap_suite`, `qubes_matrix`.
+- `make test-qubes VM=<vm>` — the real Qubes matrix; the domain must be
+  disposable or expendable (tests intentionally leave orphans in it).
+  Without `QUBES_TEST_VM` it skips, never fails.
+- `make dist` / `srpm` / `rpm` — Fedora mock build inputs (Jenkinsfile →
+  `genericFedoraRPMPipeline`); the distro version is read from `qrsh.spec`,
+  keep it in sync with `Cargo.toml`.
+
+Build is host-target only (no `--target` anywhere). Static linking is forced
+by `RUSTFLAGS=-C target-feature=+crt-static` in `.cargo/config.toml`, so build
+hosts need the glibc-static archives.
+
+## Source layout
+
+- `src/main.rs` — entry: SIGPIPE ignore, role dispatch (first token `-s` ⇒
+  remote), top-level catch-all, the single status point.
+- `src/master.rs` / `src/remote.rs` — the two roles (spec §4.3 / §4.4); each
+  is one poll loop.
+- `src/frame.rs` — the wire contract (spec §3): frame header, control codes,
+  caps. `src/argv.rs` — the command codec: NUL-joined, 4 MiB cap, raw
+  `Vec<OsString>`.
+- `src/procx.rs` — all syscalls, the only `unsafe`. `src/log.rs` — syslog
+  emulation (idents `qrsh.master` / `qrsh.remote`). `src/sigpipe.rs` — the
+  SIGCHLD death pipe.
+- `tests/fake_proxy/bin.rs` — `fake-qrsh-proxy`, a test-only `[[bin]]` that
+  stands in for `qrexec-client-vm` (removed from the RPM at install). Env
+  hooks `BSH_FAKE_CAPTURE=<path>` / `BSH_FAKE_TAMPER=short-n` drive the
+  bootstrap lane (L3/L2).
+
+## Testing quirks
+
+- Drivers use the `qrsh` binary cargo built for the same test run
+  (`CARGO_BIN_EXE_qrsh`) — no pre-build step needed for local suites.
+- Journal assertions (journalctl-based) report **SKIP**, never fail, when the
+  journal is unreadable; same for the Qubes matrix without a host.
+- Per-case watchdog in the driver: 30 s — it guards the driver against
+  hang-regressions, it is not a session-speed bound.
