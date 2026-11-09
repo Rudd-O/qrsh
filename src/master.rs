@@ -46,7 +46,7 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::io::RawFd;
 
-use crate::frame::{self, ControlFrame, ExecRequest, FrameAcc, Ready, MAX_MUX_READ};
+use crate::frame::{self, ExecRequest, FrameAcc, Ready, TLVFrame, MAX_MUX_READ};
 use crate::log;
 use crate::procx::{self, Spawn};
 use crate::protocol::{End, Outcome, Protocol};

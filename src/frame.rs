@@ -169,7 +169,7 @@ pub fn send_frame(fd: RawFd, stream: u16, active: bool, payload: &[u8]) -> Resul
     }
 }
 
-fn read_expected_frame_code(fd: RawFd, expected: ControlFrameCode) -> Result<(), FrameReadError> {
+fn read_expected_frame_code(fd: RawFd, expected: TLVFrameCode) -> Result<(), FrameReadError> {
     let mut cmd_code = [0u8; 1];
     match procx::read_some(fd, &mut cmd_code) {
         Err(e) => Err(FrameReadError::Eio(e)),
@@ -313,11 +313,11 @@ impl fmt::Display for FrameWriteError {
 
 impl error::Error for FrameWriteError {}
 
-pub(crate) trait ControlFrame
+pub(crate) trait TLVFrame
 where
     Self: Into<Vec<u8>>,
 {
-    fn code() -> ControlFrameCode;
+    fn code() -> TLVFrameCode;
 
     // Read frame length and frame contents, then attempt
     // to decode the frame.
@@ -359,8 +359,8 @@ pub(crate) enum Either<A, B> {
 /// consumes exactly what it promises.
 pub(crate) fn read_either<A, B>(fd: RawFd) -> Result<Either<A, B>, FrameReadError>
 where
-    A: ControlFrame,
-    B: ControlFrame,
+    A: TLVFrame,
+    B: TLVFrame,
 {
     let left = u8::from(A::code());
     let right = u8::from(B::code());
@@ -381,7 +381,7 @@ where
 }
 
 #[derive(PartialEq)]
-pub(crate) enum ControlFrameCode {
+pub(crate) enum TLVFrameCode {
     Ready,
     ExecRequest,
     ExecAck,
@@ -390,60 +390,60 @@ pub(crate) enum ControlFrameCode {
     SpawnFault,
 }
 
-impl From<ControlFrameCode> for u8 {
+impl From<TLVFrameCode> for u8 {
     /// A control frame's 1-byte wire code — the single source of truth for
     /// the wire byte that acts as header for the command.
-    fn from(c: ControlFrameCode) -> u8 {
+    fn from(c: TLVFrameCode) -> u8 {
         match c {
-            ControlFrameCode::Ready => 17,
-            ControlFrameCode::ExecRequest => 18,
-            ControlFrameCode::ExecAck => 20,
-            ControlFrameCode::ExecNAK => 19,
-            ControlFrameCode::SpawnConfirmation => 21,
-            ControlFrameCode::SpawnFault => 22,
+            TLVFrameCode::Ready => 17,
+            TLVFrameCode::ExecRequest => 18,
+            TLVFrameCode::ExecAck => 20,
+            TLVFrameCode::ExecNAK => 19,
+            TLVFrameCode::SpawnConfirmation => 21,
+            TLVFrameCode::SpawnFault => 22,
         }
     }
 }
 
-impl TryFrom<u8> for ControlFrameCode {
+impl TryFrom<u8> for TLVFrameCode {
     type Error = ();
 
     /// A control frame's 1-byte wire code — the single source of truth for
     /// the wire byte that acts as header for the command.
-    fn try_from(c: u8) -> Result<ControlFrameCode, Self::Error> {
+    fn try_from(c: u8) -> Result<TLVFrameCode, Self::Error> {
         match c {
-            17 => Ok(ControlFrameCode::Ready),
-            18 => Ok(ControlFrameCode::ExecRequest),
-            19 => Ok(ControlFrameCode::ExecNAK),
-            20 => Ok(ControlFrameCode::ExecAck),
-            21 => Ok(ControlFrameCode::SpawnConfirmation),
-            22 => Ok(ControlFrameCode::SpawnFault),
+            17 => Ok(TLVFrameCode::Ready),
+            18 => Ok(TLVFrameCode::ExecRequest),
+            19 => Ok(TLVFrameCode::ExecNAK),
+            20 => Ok(TLVFrameCode::ExecAck),
+            21 => Ok(TLVFrameCode::SpawnConfirmation),
+            22 => Ok(TLVFrameCode::SpawnFault),
             _ => Err(()),
         }
     }
 }
 
-/// Implement both halves of a no-payload `ControlFrame` from the
+/// Implement both halves of a no-payload `TLVFrame` from the
 /// frame's name: `From` — the wire bytes are the code byte plus a
-/// zeroed length — and `ControlFrame`, whose `code()` is the
-/// same-named `ControlFrameCode` variant and whose `decode` verifies
+/// zeroed length — and `TLVFrame`, whose `code()` is the
+/// same-named `TLVFrameCode` variant and whose `decode` verifies
 /// the length is zero.  The frame's name is therefore its wire
 /// code's variant name; unit structs only — `Self` in `decode`'s
 /// `Ok` is a value only for unit structs, so a frame with a payload
 /// fails to compile.
-macro_rules! no_payload_control_frame {
+macro_rules! no_payload_tlv_frame {
     ($name:ident) => {
         pub(crate) struct $name;
 
         impl From<$name> for Vec<u8> {
             fn from(_c: $name) -> Vec<u8> {
-                vec![ControlFrameCode::$name.into(), 0, 0, 0]
+                vec![TLVFrameCode::$name.into(), 0, 0, 0]
             }
         }
 
-        impl ControlFrame for $name {
-            fn code() -> ControlFrameCode {
-                ControlFrameCode::$name
+        impl TLVFrame for $name {
+            fn code() -> TLVFrameCode {
+                TLVFrameCode::$name
             }
 
             fn decode(fd: RawFd) -> Result<Self, FrameReadError> {
@@ -461,27 +461,27 @@ macro_rules! no_payload_control_frame {
     };
 }
 
-no_payload_control_frame!(Ready);
+no_payload_tlv_frame!(Ready);
 
-no_payload_control_frame!(ExecNAK);
+no_payload_tlv_frame!(ExecNAK);
 
-no_payload_control_frame!(ExecAck);
+no_payload_tlv_frame!(ExecAck);
 
 // The ExecRequest control frame.
 pub(crate) struct ExecRequest(pub(crate) Vec<OsString>);
 
 impl From<ExecRequest> for Vec<u8> {
     fn from(c: ExecRequest) -> Vec<u8> {
-        let code: u8 = ControlFrameCode::ExecRequest.into();
+        let code: u8 = TLVFrameCode::ExecRequest.into();
         let payload = argv::encode(&c.0);
         let length = len_field_encode(payload.len() as u32);
         [vec![code], length.to_vec(), payload].concat()
     }
 }
 
-impl ControlFrame for ExecRequest {
-    fn code() -> ControlFrameCode {
-        ControlFrameCode::ExecRequest
+impl TLVFrame for ExecRequest {
+    fn code() -> TLVFrameCode {
+        TLVFrameCode::ExecRequest
     }
 
     fn decode(fd: RawFd) -> Result<Self, FrameReadError> {
@@ -528,7 +528,7 @@ pub(crate) const MAX_CMD_BLOCK: usize = 0x400_000; // 4 MiB
 // (clean — `exec` succeeded, the session starts) and the
 // `SpawnFault` — payload `!H code` (the fault code the master
 // settles on) + the message bytes, capped at `MAX_SPAWN_FAULT`.
-no_payload_control_frame!(SpawnConfirmation);
+no_payload_tlv_frame!(SpawnConfirmation);
 
 pub(crate) struct SpawnFault {
     pub(crate) code: u16,
@@ -537,7 +537,7 @@ pub(crate) struct SpawnFault {
 
 impl From<SpawnFault> for Vec<u8> {
     fn from(f: SpawnFault) -> Vec<u8> {
-        let code: u8 = ControlFrameCode::SpawnFault.into();
+        let code: u8 = TLVFrameCode::SpawnFault.into();
         let mut payload = Vec::with_capacity(2 + f.msg.len());
         payload.extend_from_slice(&f.code.to_be_bytes());
         payload.extend_from_slice(&f.msg);
@@ -546,9 +546,9 @@ impl From<SpawnFault> for Vec<u8> {
     }
 }
 
-impl ControlFrame for SpawnFault {
-    fn code() -> ControlFrameCode {
-        ControlFrameCode::SpawnFault
+impl TLVFrame for SpawnFault {
+    fn code() -> TLVFrameCode {
+        TLVFrameCode::SpawnFault
     }
 
     fn decode(fd: RawFd) -> Result<Self, FrameReadError> {
@@ -579,7 +579,7 @@ impl ControlFrame for SpawnFault {
 mod tests {
     use super::*;
 
-    fn assert_no_payload_laying<T: ControlFrame + Into<Vec<u8>>>(frame: T, code: u8) {
+    fn assert_no_payload_laying<T: TLVFrame + Into<Vec<u8>>>(frame: T, code: u8) {
         let bytes = frame.into();
         assert_eq!(bytes, vec![code, 0, 0, 0]);
     }
