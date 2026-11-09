@@ -28,7 +28,7 @@
 //! outcome.  The stderr line lands on the caller's terminal, outside
 //! the frame lane (no-trace-clean, section 1.3 goal 4).  The command
 //! itself is raw bytes end to
-//! end: no UTF-8 gate, no re-encoding — the kernel's `MAX_ARG_STRLEN`
+//! end: no UTF-8 check, no re-encoding — the kernel's `MAX_ARG_STRLEN`
 //! at `execve()` time is the only per-argument limit (§3.3: kernel
 //! judges).
 
@@ -130,11 +130,11 @@ impl<'a> Protocol for Start<'a> {
     }
 }
 
-/// State 1: the parsed face.  Work: the un-gated start line
+/// State 1: the parsed face.  Work: the unconditional start line
 /// (section 4.4.1 — placed before the command decode so a refused
 /// handshake still shows it in the journal).
 struct Parsed {
-    /// `-d` — this run's debug gate.
+    /// `-d` — this run's debug switch.
     debug: bool,
     /// The pinned argv's display form — the one member the start
     /// line quotes.
@@ -146,7 +146,7 @@ impl Protocol for Parsed {
 
     fn step(self) -> Result<Handshake, Outcome> {
         // the remote's first line, the moment its logger opens — before
-        // the command handshake, un-gated (section 4.8: the default-path
+        // the command handshake, unconditional (section 4.8: the default-path
         // line set is pinned; the placement precedes the command decode,
         // so a refusal of the handshake still shows it in the journal)
         log::remote_info(&format!("Started with arguments: {}", self.argv));
@@ -168,7 +168,7 @@ impl Protocol for Parsed {
 /// caller's stderr, and settles 125 through the caller — no
 /// confirmation is ever sent.
 struct Handshake {
-    /// `-d` — this run's debug gate.
+    /// `-d` — this run's debug switch.
     debug: bool,
 }
 
@@ -228,7 +228,7 @@ impl Protocol for Handshake {
 
 /// The refusal report (section 4.4.2): every member of the one
 /// refusal class settles with the same two lines — one to the
-/// caller's stderr, one un-gated error line to the journal.
+/// caller's stderr, one unconditional error line to the journal.
 fn refusal_report(line: &str) {
     eprintln!("qrsh: {line}");
     log::remote_error(line);
@@ -237,7 +237,7 @@ fn refusal_report(line: &str) {
 /// State 3: the child boot and the spawn confirmation (section
 /// 4.4.3 / section 4.4.4 / section 4.4.5) — the received command,
 /// booted: the death pipe wired before the fork, the fork itself,
-/// the err-lane gate, and the spawn report — the lengthless
+/// the err-lane phase, and the spawn report — the lengthless
 /// `SpawnConfirmation` on the spawn rows, the fault-coded
 /// `SpawnFault` on the failure rows (section 4.5 invariant 2: the
 /// parent is the sole writer of the confirmation for the whole
@@ -266,7 +266,7 @@ impl Protocol for Spawn {
         // code rides the frame, the process exit is carried
         // separately: exit 0 on the exec rows — the frame carries
         // the code; every pre-fork boot failure — pipe, wiring,
-        // fork — and the gate's corrupt-lane row exit 1).  The
+        // fork — and the err-lane phase's corrupt-lane row exit 1).  The
         // pinned order: the frame leaves before the `Started` line
         // `finish` writes next.
         match boot_child(&self.cmd, chld_rd) {
@@ -417,7 +417,7 @@ impl Session {
                 let _ = procx::read_some(self.chld_rd, &mut [0u8; 64]);
                 return match procx::waitpid_nb(self.pid) {
                     Some(WaitStatus::Exited(c)) => {
-                        // the remote's one un-gated death line (section
+                        // the remote's one unconditional death line (section
                         // 4.8: the status only — there is no closing pair
                         // in the line set)
                         log::remote_info(&format!("child exited, status {c}"));
@@ -521,8 +521,8 @@ enum Boot {
 ///
 /// The err pipe is opened before the fork (invariant 1); its write
 /// end is CLOEXEC, so *success is its EOF* — no close dance anywhere
-/// in the child.  Its read end is non-blocking from birth: the gate's
-/// death-wake branch must drain it without blocking (the signal-death
+/// in the child.  Its read end is non-blocking from birth: the err-lane
+/// phase's death-wake branch must drain it without blocking (the signal-death
 /// child writes nothing).
 fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
     let nice = super::quoted_ellipsized(cmd);
@@ -586,7 +586,7 @@ fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
             // the parent, at exec in the child) is precisely what
             // makes *EOF == exec succeeded* (invariant 1 of
             // section 4.5) — a parent-held write end would keep
-            // the lane open and starve the gate of the only clean
+            // the lane open and starve the err-lane phase of the only clean
             // outcome
             procx::close(ks_r);
             procx::close(co_w);
@@ -634,7 +634,7 @@ fn child_side(cmd: &[OsString], err_w: RawFd, ks_r: RawFd, co_w: RawFd, ce_w: Ra
     // `execve`: the CLOEXEC flag is cleared on the kept fds after
     // the dup2s
     // best effort: the flag fiddle cannot change the exec outcome the
-    // gate is about to classify
+    // err-lane phase is about to classify
     let _ = procx::clear_cloexec(0);
     let _ = procx::clear_cloexec(1);
     let _ = procx::clear_cloexec(2);
@@ -647,7 +647,7 @@ fn child_side(cmd: &[OsString], err_w: RawFd, ks_r: RawFd, co_w: RawFd, ce_w: Ra
     procx::close_all_but_stdio(err_w);
     // the raw-byte pass-through (section 3.3): the
     // handshake's decoded bytes are the `execve` bytes — no re-
-    // encoding, no gate
+    // encoding, no check
     let argv: Vec<&OsStr> = cmd.iter().map(OsString::as_os_str).collect();
     match procx::execvp(&argv) {
         Ok(()) => unreachable!("execvp returns only on failure"),
@@ -671,7 +671,7 @@ fn child_abort(errno: i32, err_w: RawFd) -> ! {
     procx::die(if byte == 1 { 127 } else { 126 });
 }
 
-/// The parent's gate (section 4.4.4): `poll([err_r, chld_rd])` — the
+/// The parent's err-lane phase (section 4.4.4): `poll([err_r, chld_rd])` — the
 /// lane resolves by exactly one of three events, with no spinning and
 /// no time-out (section 4.4.4: bounded by construction):
 ///
@@ -686,7 +686,7 @@ fn child_abort(errno: i32, err_w: RawFd) -> ! {
 ///     completed before the death, so `Spawned` (the session loop reaps
 ///     the child and reports its real status); any other
 ///     byte settles the 126 `child died before exec` with
-///     `process_exit = 1` (the gate shape of section 4.4.4).
+///     `process_exit = 1` (the err-lane phase of section 4.4.4).
 fn gate(
     nice: String,
     chld_rd: RawFd,
@@ -727,7 +727,7 @@ fn gate(
                 }
                 GateRead::Again | GateRead::Fault => continue,
                 // a lane byte that is neither `1` nor `2`: corruption
-                // class — the report is garbage, and the gate settles
+                // class — the report is garbage, and the err-lane phase settles
                 // it the way it settles a death without a byte
                 GateRead::Byte(_) => {
                     return Boot::Failed {
@@ -793,7 +793,7 @@ enum GateRead {
 
 /// One byte off the (non-blocking) err lane; `Again` is the
 /// signal-death empty pipe; `Fault` a real read error (defensive
-/// class — the gate re-polls, the death wake will settle it).
+/// class — the err-lane phase re-polls, the death wake will settle it).
 fn read_gate(err_r: RawFd) -> GateRead {
     let mut buf = [0u8; 1];
     match procx::read_some(err_r, &mut buf) {

@@ -65,8 +65,8 @@ fn main() {
         Err(boxed) => {
             // the catch-all (spec section 4.1/section 4.7): one line to
             // stderr (both roles); then the crash pair to syslog on
-            // the role's ident, un-gated — a crash is an error-class
-            // event, not a debug one (the section 4.8 error gate);
+            // the role's ident, unconditional — a crash is an error-class
+            // event, not a debug one (the section 4.8 emission rule);
             // the exit is the catch-all's own `Code(1)` through the
             // single status point
             let msg = panic_message(&boxed);

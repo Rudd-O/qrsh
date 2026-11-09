@@ -759,7 +759,7 @@ pub struct DriveOpts {
     /// The `ExecRequest` payload (the NUL-joined command block) — or
     /// None to write NO payload bytes: the frame carries the code
     /// and the length only (the empty-block class, and the capacity
-    /// gate, which fires before a payload byte would move).
+    /// check, which fires before a payload byte would move).
     pub block: Option<Vec<u8>>,
     pub actions: Vec<Action>,
     pub deadline: Duration,
@@ -969,7 +969,7 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
     let mut acc: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 128 * 1024];
     loop {
-        // 1) drain whatever the remote already sent, POLLIN-gated so a
+        // 1) drain whatever the remote already sent, POLLIN-restricted so a
         //    silent pipe yields a poll timeout, not a block
         if !aborted {
             let ro = ro.as_ref().ok_or("drive: read end already closed")?;

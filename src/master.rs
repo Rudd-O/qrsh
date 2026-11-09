@@ -36,7 +36,7 @@
 //! Polling: the uniform `procx::poll_wait` call pattern, two loops on
 //! this end (the confirmation phase and the session loop).  The call-
 //! site count exceeds section 5.3's literal "2 poll sites" because
-//! each end runs its own polling loops (the remote gate in
+//! each end runs its own polling loops (the remote err-lane phase in
 //! remote.rs adds one more) — the waiting semantics (no time-outs,
 //! SIGCHLD self-pipe, reap-at-wake) are the actual D2 contract
 //! (recorded, per spec section 2.3 D2): no time-bound ever appears in
@@ -104,18 +104,18 @@ fn build_helper_line(n: usize, debug: bool) -> String {
 /// State 1: the parsed CLI — the members the boot-data phase and its
 /// successors need.  Prior to opening the session to the remote side.
 struct ReadyForConnection {
-    /// `-d` — this run's debug gate (section 4.8).
+    /// `-d` — this run's debug switch (section 4.8).
     debug: bool,
     /// `--exe <path>` (probe-only artifact source, section 4.3.2)
     /// — an `OsString` path: under the raw-byte model (section 3.3)
-    /// there is no UTF-8 gate on the CLI face, so arbitrary bytes are
+    /// there is no UTF-8 check on the CLI face, so arbitrary bytes are
     /// legal and judge themselves at `open(2)`.
     exe: Option<OsString>,
     /// The called VM — the first non-flag token (arbitrary bytes —
     /// it is a domain name, not a command).
     vm: OsString,
     /// The remote command as raw bytes — NUL-joined and delivered
-    /// in-channel (section 3.3); no codec, no gate.
+    /// in-channel (section 3.3); no codec, no check.
     cmd: Vec<OsString>,
 }
 
@@ -165,7 +165,7 @@ fn parse_args(args: &[OsString]) -> Result<ReadyForConnection, ParseError> {
 /// The §4.3.2 self-artifact read: `/proc/self/exe` by default (the
 /// master delivers the very binary it runs — no embedding, no drift,
 /// section 5.1), the named file under `--exe` (arbitrary bytes;
-/// `open_rd` takes an `&OsStr` and no gate stands in front of it).
+/// `open_rd` takes an `&OsStr` and no check stands in front of it).
 /// Any miss is the "cannot execute" class: 127, before the proxy is
 /// born.
 fn read_artifact(exe: Option<&OsStr>) -> Result<Vec<u8>, String> {
@@ -683,8 +683,8 @@ impl Protocol for Handshake {
     }
 }
 
-/// State 5: the confirmation phase (section 4.3.5) — select-gated,
-/// before the TTY ever occurs in a read list; the read is the spawn
+/// State 5: the confirmation phase (section 4.3.5) — the TTY stays
+/// out of the read list until the session loop; the read is the spawn
 /// report — the lengthless `SpawnConfirmation` (clean) or the
 /// `SpawnFault` (code + message), read as a one-of-two by
 /// `frame::read_either` — all-or-nothing, no accumulator: the remote
@@ -719,7 +719,7 @@ impl Protocol for AwaitSpawn {
 
     fn step(self) -> Result<Session, Outcome> {
         // --- the confirmation phase (section 4.3.5)
-        // — select-gated, before the TTY ever occurs in a read list.
+        // — the TTY stays out of the read list until the session loop.
         // The proxy may die before the confirmation arrives; the two
         // possibilities are distinguished here, never polled.  The
         // read is the spawn report — the lengthless SpawnConfirmation
@@ -947,7 +947,7 @@ impl Session {
     }
 }
 
-/// The session-end line (master side — un-gated): the proxy's own
+/// The session-end line (master side — unconditional): the proxy's own
 /// exit status, annotated that the proxy exits
 /// with the remote session's status (the qrexec-client-vm convention).
 /// Every master session path that holds the waited status settles
@@ -1114,7 +1114,7 @@ mod tests {
         assert_eq!(exe.exe.as_deref(), Some(OsStr::new("/tmp/x")));
     }
 
-    /// Non-UTF-8 argv is raw-byte-legal (no UTF-8 gate — the kernel
+    /// Non-UTF-8 argv is raw-byte-legal (no UTF-8 check — the kernel
     /// judges at `execve`, §3.3/§4.3.1): the `--exe` path and the
     /// command arguments carry arbitrary bytes.
     #[test]

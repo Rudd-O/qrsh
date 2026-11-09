@@ -1,6 +1,6 @@
 //! argv.rs — the §3.3 command codec: how the session command rides the
 //! channel (raw bytes, NUL-joined, big-endian length-prefixed — the
-//! raw-bytes end-to-end contract: no re-encoding, no UTF-8 gate).
+//! raw-bytes end-to-end contract: no re-encoding, no UTF-8 check).
 //!
 //! Contract (spec section 5.1 `argv.rs` row, section 3.3):
 //!   * **encode** (master side): `arg1\0arg2\0…\0argN\0` — every
@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn raw_bytes_pass_through() {
-        // no UTF-8 gate: Latin-1, CJK, emoji, and a lone 0xFF all
+        // no UTF-8 check: Latin-1, CJK, emoji, and a lone 0xFF all
         // survive the round trip byte-for-byte
         let cmd = argv_of(&[
             b"\xc3\xa9", // é, Latin-1

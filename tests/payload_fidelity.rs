@@ -12,7 +12,7 @@ mod common;
 
 use common::{drive_remote, enc, s, split_lenient, streamed, DriveOpts};
 
-const CAP: u32 = 0x40_0000; // MAX_CMD_BLOCK: the frame's length-gate cap (4 MiB)
+const CAP: u32 = 0x40_0000; // MAX_CMD_BLOCK: the frame's length-check cap (4 MiB)
 const NAK: u8 = 19; // the ExecNAK frame code: the remote's one refusal class
 
 fn drive(
@@ -95,7 +95,7 @@ fn j3_empty_block() {
     assert_refusal("j3' empty-block", &r, NAK);
 }
 
-// j4' — capacity refusal at the frame's length gate: 4 MiB + 1
+// j4' — capacity refusal at the frame's length check: 4 MiB + 1
 // refuses BEFORE any payload byte moves; the exchange is exactly the
 // readiness frame + the length-prefixed request frame (no payload
 // bytes written) + the NAK (assert the lane carries nothing past the

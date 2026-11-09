@@ -4,7 +4,7 @@ Status: **normative**. This document specifies the program as it currently
 behaves. Statements marked *normative* bind the implementation; statements
 marked *recorded* are documented judgment calls. The source tree under
 `src/` is the reference implementation this document describes; machine-
-verifiable invariants are guarded by the QA gate and probe suites named in
+verifiable invariants are guarded by the QA check and probe suites named in
 section 5.
 
 The program is one statically linked binary carrying two roles — the
@@ -135,8 +135,8 @@ verification plan (section 5.5):
 |---|---|
 | No group kill | The program contains no kill of the child at all — group or single — both are simply absent, with no placeholder (§4.6). Revisit, if ever, only in the separate deferred pty work. |
 | No pty | Out of scope. The session relays byte streams; it does not allocate a pty on the remote. |
-| No timeouts, ever | No waiting call in the program carries a time bound of any kind; liveness rests on the waitable-event design (D2, §2.3) and is enforced by the QA gate (§5.3). |
-| No threads | Single thread per process; the QA gate forbids the thread/async/spawn/timeout pattern families (§5.3). |
+| No timeouts, ever | No waiting call in the program carries a time bound of any kind; liveness rests on the waitable-event design (D2, §2.3) and is enforced by the QA check (§5.3). |
+| No threads | Single thread per process; the QA check forbids the thread/async/spawn/timeout pattern families (§5.3). |
 | No environment steering | The remote boot path is environment-blind by rule (§3.2.2). |
 | No content verification of the lane | The lane is length-checked, not content-checked (§3.6, recorded limit). |
 
@@ -204,7 +204,7 @@ stdio inherited). One byte-stream, three phases on it, in order:
    frame (it proves itself on the lane before any command byte moves);
    the master reads it, then writes the `ExecRequest` frame in one
    write (code + u32-BE block length + the NUL-joined block); the
-   remote judges the frame — the 4 MiB cap fires at the length gate,
+   remote judges the frame — the 4 MiB cap fires at the length check,
    before a single payload byte moves — and answers with the exec
    reply: a lengthless `ExecAck` (accepted) or `ExecNAK` (refused)
    (§3.3). A refusal is one class: the `ExecNAK` reply, one line to
@@ -214,7 +214,7 @@ stdio inherited). One byte-stream, three phases on it, in order:
    signal*; child: own session (`setsid`), the three session pipes into
    `0/1/2`, close the rest (session-parent fds), `execvp` the user
    command — on exec failure, one classified byte on the err lane. The
-   parent's gate resolves the spawn outcome from the err lane: EOF,
+   parent's err-lane phase resolves the spawn outcome from the err lane: EOF,
    byte `1`, byte `2`, or a corrupt byte (§4.4.3, §4.4.4).
 6. **Spawn report.** Exec success ⇒ the remote sends the lengthless
    `SpawnConfirmation` frame (the clean report) and the parent enters
@@ -222,10 +222,10 @@ stdio inherited). One byte-stream, three phases on it, in order:
    spawn-report writer) sends the `SpawnFault` frame — code
    `127`/`126` with a message; its payload (the `u16` BE report code +
    message) is the §3.4 shape. The master consumes the spawn report
-   select-gated, all-or-nothing, before the TTY ever occurs in a read
+   all-or-nothing, with the TTY still out of the read
    list (§4.3.5): clean starts the session; fault ends it with that
    code; a missing report (EOF before the frame completes, a wrong
-   code byte, a length-gate refusal, a truncated payload) ends it in
+   code byte, a length-check refusal, a truncated payload) ends it in
    the 125 class.
 7. **Session.** Both loops then run to their single exit (§2.2.7,
    §4.3.7, §4.4.6). No signal wiring exists on either side of the
@@ -240,7 +240,7 @@ stdio inherited). One byte-stream, three phases on it, in order:
 
 Five decisions fix the shape of both loops. They are the program's own
 design and are enforced by structure (single site per mechanism), by the
-QA gate (§5.3), and by the probe suites (§5.5):
+QA check (§5.3), and by the probe suites (§5.5):
 
 * **D1 — Abandon, don't drain.** Termination per loop end is one: on the
   remote, the child-death return (P5) or the channel-EOF return (P6); on
@@ -272,8 +272,8 @@ QA gate (§5.3), and by the probe suites (§5.5):
   at the wake, in the loop.
 * **D5 — The single loop is the whole program.** Each role's session is
   one poll loop, single-threaded, with no blocking point outside it. The
-  bootstrap phases (the remote's gate, the master's confirmation phase)
-  are separate short loops that terminate by construction — the gate by
+  bootstrap phases (the remote's err-lane phase, the master's confirmation phase)
+  are separate short loops that terminate by construction — the err-lane phase by
   one of the finite err-lane outcomes (§4.4.4), the confirmation phase by a
   parseable spawn report, an EOF, or the proxy's death (§4.3.5) — and
   they too are timeout-free. The QA forbidden-pattern list is the
@@ -360,8 +360,8 @@ session frames (§3.5).
 | `PACKLEN` | `8` | the frame header width |
 | header format | `!HbIx` | stream `u16` BE, active `i8`, payload length `u32` BE, one pad byte |
 | unframed residue shape (§3.2.3) | `!H` + `!I` | retval, then message length; `6 + len(msg)` bytes total — the boot script's fault residue, scraped at the delivery position (§4.3.4 item 3) |
-| `MAX_CMD_BLOCK` | `0x400_000` (4 MiB) | the `ExecRequest` frame's command block length cap (the length gate, §3.3); the length passes at `≤` |
-| `MAX_SPAWN_FAULT` | `0x400` (1 KiB) | the `SpawnFault` frame's payload cap (the 2-byte code head + the message); the declared length passes at `≤`, and the gate fires before any payload byte is allocated (§3.4) |
+| `MAX_CMD_BLOCK` | `0x400_000` (4 MiB) | the `ExecRequest` frame's command block length cap (the length check, §3.3); the length passes at `≤` |
+| `MAX_SPAWN_FAULT` | `0x400` (1 KiB) | the `SpawnFault` frame's payload cap (the 2-byte code head + the message); the declared length passes at `≤`, and the check fires before any payload byte is allocated (§3.4) |
 | poll list bound | 8 entries | the single `poll` wait pattern's stack-array bound (asserted) |
 | per-argument kernel limit | `MAX_ARG_STRLEN` (128 KiB) | the *only* per-argument limit left; it fires at `execve()` time (§3.3) |
 
@@ -496,7 +496,7 @@ all — the session command appears on no argv anywhere.
 ### 3.3 The command handshake (normative)
 
 The session command is a vector of argument bytes with **no UTF-8
-gate** — raw bytes end to end: the master ships exactly the bytes it was
+check** — raw bytes end to end: the master ships exactly the bytes it was
 given; the remote hands them to `execve()` unchanged. It travels on the
 channel in one synchronous exchange, in the handshake's own short
 control frames — before the session frame stream (§3.5) exists. The
@@ -510,7 +510,7 @@ by construction (`echo yes` → `echo\0yes\0`, `N = 9`). Adjacent NULs
 | a | remote → 1 B | the lengthless `Ready` frame (code `17`) — the remote announces it is on the lane before any command byte moves. |
 | b | master reads 1 B | `17` ⇒ continue; a read fault settles by the proxy-death report (§4.3.4 item 3) — a genuine EIO keeps its own line (code 1). |
 | c | master → `5 + N` B | the `ExecRequest` frame, in one write: code `18`, `u32` big-endian `N` (the byte length of the argv block), then exactly the `N` block bytes. A failed write settles by the proxy-death report (§4.3.4 item 3). |
-| d | remote → 1 B | the remote reads the frame and judges it, in order — the length gate first (`N > 4 MiB`, `MAX_CMD_BLOCK`, is refused **before any payload byte is transferred**), then the byte model — and answers with the exec reply: the lengthless `ExecAck` (code `20`) on acceptance, the lengthless `ExecNAK` (code `19`) on refusal and **exit 125** (the refusal class below). |
+| d | remote → 1 B | the remote reads the frame and judges it, in order — the length check first (`N > 4 MiB`, `MAX_CMD_BLOCK`, is refused **before any payload byte is transferred**), then the byte model — and answers with the exec reply: the lengthless `ExecAck` (code `20`) on acceptance, the lengthless `ExecNAK` (code `19`) on refusal and **exit 125** (the refusal class below). |
 | e | master reads 1 B | `20` ⇒ the confirmation phase (§4.3.5); `19` ⇒ the handler line `remote refused the command`, **exit 125**; a read fault settles as in step b. |
 
 The refusals are **one class**: the lengthless `ExecNAK` reply on the
@@ -523,7 +523,7 @@ position instead settles by the proxy-death report (§4.3.4 item 3).
 The class covers every `ExecRequest` read fault:
 
 * the block length `N > 4 MiB` (`MAX_CMD_BLOCK`) — the cap, at the
-  frame's length gate, before any payload byte is transferred;
+  frame's length check, before any payload byte is transferred;
 * EOF before the frame is complete — the `u32` length or the promised
   `N` bytes (including `N = 0`);
 * the block is **not NUL-terminated**: its final byte is not `0x00` —
@@ -570,10 +570,10 @@ never partial. Report codes:
   corrupt-lane-byte class (message `child died before exec`).
 
 The `SpawnFault` payload is capped at `MAX_SPAWN_FAULT` (1 KiB): a
-declared length above the cap is refused **at the length gate,
+declared length above the cap is refused **at the length check,
 before any payload byte is transferred**, and settles on the master
 as the `125` no-report class (§4.3.5).  The bound is a
-reader-side allocation gate — the live messages are display-bounded
+reader-side allocation check — the live messages are display-bounded
 (the ellipsized command is 80 characters) and fit with room to
 spare.
 
@@ -586,15 +586,15 @@ message string) and is scraped by the master at the delivery position
 complete residue settles on its own code through the `remote: <msg>`
 line, the same settlement a `SpawnFault` receives.
 
-Master consumption (select-gated, all-or-nothing, before the TTY ever
-occurs in a read list; §4.3.5): there is no accumulator and no seed —
+Master consumption (all-or-nothing, with the TTY still out of the read
+list; §4.3.5): there is no accumulator and no seed —
 the read is the one-of-two:
 
 * **clean report ⇒ the session starts**;
 * **fault report ⇒ log `remote: <msg>`, terminate with the report's
   code**;
 * **no report — EOF on the lane before the frame is complete, a wrong
-  code byte, a `SpawnFault` refused at its length gate, or a
+  code byte, a `SpawnFault` refused at its length check, or a
   truncated payload ⇒ log `remote sent no confirmation: channel
   closed`, terminate with `125`** — "domain does not exist / the
   service did not report", including the row-4 non-covered edges
@@ -655,7 +655,7 @@ Stream-0 close frame: `00 00 | 00 | 00 00 00 00 00 | 00`
 The helper line publishes `N` — the byte count of the artifact's
 payload — in decimal, in its two places (§3.2.1). The script reads
 exactly `N` bytes off the stream and verifies the staged file's byte
-count **before** any exec. What the gate buys:
+count **before** any exec. What the check buys:
 
 * a truncated delivery fails at the check, not at `execve` — an early
   channel EOF leaves a *short* file (`head -c N` exits 0 on EOF), and the
@@ -669,9 +669,9 @@ count **before** any exec. What the gate buys:
   boundary the channel crosses into, and everything inside it is under
   the session's own control.
 
-*Recorded limit:* the gate is on length, not on content — a delivery of
+*Recorded limit:* the check is on length, not on content — a delivery of
 exactly `N` bytes whose content differs from the artifact is not
-distinguished from the genuine one. The gate defends the lane against a
+distinguished from the genuine one. The check defends the lane against a
 truncated (mis-counted) delivery, not against a full-length content
 substitution; read with §1.4, it does not protect against the master.
 
@@ -681,7 +681,7 @@ Every terminal status of either role resolves to one of:
 
 | Status | Meaning |
 |---|---|
-| **125** | *no report / refusal*: no spawn report — the lane's EOF before the frame is complete, a wrong code byte at the report position, a `SpawnFault` refused at its length gate, a truncated report payload (domain absent, the service did not report — including the dead boot channel with no §3.2.3 residue to scrape); the command-handshake refusal class (length gate, premature EOF, non-NUL-terminated block, wrong code byte) — the remote answers `ExecNAK` and exits 125, and the master's read of that NAK settles 125; the proxy-death report's not-yet-reaped arm (§4.3.4 item 3). |
+| **125** | *no report / refusal*: no spawn report — the lane's EOF before the frame is complete, a wrong code byte at the report position, a `SpawnFault` refused at its length check, a truncated report payload (domain absent, the service did not report — including the dead boot channel with no §3.2.3 residue to scrape); the command-handshake refusal class (length check, premature EOF, non-NUL-terminated block, wrong code byte) — the remote answers `ExecNAK` and exits 125, and the master's read of that NAK settles 125; the proxy-death report's not-yet-reaped arm (§4.3.4 item 3). |
 | **126** | *other spawn failure*: the remote child's classified "other errno" exec failure, the remote's pre-fork spawn failures (`cannot spawn <cmd>: …`), and the remote's corrupt-lane-byte boot class; and every boot-script fault row on the called side (§3.2.3), which the master settles as its own 126 through the `remote: <msg>` line. |
 | **127** | *cannot execute*: the remote child's `ENOENT`/`EACCES`/`ENOEXEC` class (message `cannot execute <cmd>: no such file or directory`); the master's own proxy-spawn failure (fork/exec/wiring); and the master's artifact read failure (its `open`/`read` of the deliverable). |
 | the child's own code | a clean session: the waited child's (remote) or proxy's (master) `WIFEXITED` code, carried end to end. |
@@ -712,7 +712,7 @@ One binary, one `main`. Sequence on entry:
    point and hand the caller a raw signal status without the documented
    boundary) becomes:
    * one line to stderr: `qrsh: unhandled error in the main loop: <payload>`;
-   * the role's syslog crash pair, un-gated — the crash is an error-class
+   * the role's syslog crash pair, unconditional — the crash is an error-class
      event, not a debug one — `unhandled exception in the main loop`
      and `traceback: <payload>` on the role's ident;
    * exit **1** through the single status point.
@@ -746,7 +746,7 @@ non-flag token; `--exe` consumes its path (a missing path is a usage
 error); the rest are the VM name and the command — with **at least one
 command argument** required (empty ⇒ usage line, exit 1). The VM name and
 the command arguments are **raw bytes** (arbitrary argv is legal; no
-UTF-8 gate: overlong or awkward tokens are the kernel's to judge at
+UTF-8 check: overlong or awkward tokens are the kernel's to judge at
 `execve()` time, not the wire's). Usage line:
 `qrsh: master: usage: qrsh [-d] [--exe <path>] <vm> <cmd...>`.
 
@@ -755,7 +755,7 @@ UTF-8 gate: overlong or awkward tokens are the kernel's to judge at
 The deliverable is, by default, **the running binary itself**:
 `open("/proc/self/exe", O_RDONLY | O_CLOEXEC | O_NOCTTY)`, drained to the
 end. Under `--exe <path>` the named file is read instead (arbitrary bytes
-in the path; `open(2)` is the only gate) — a probe-only override that
+in the path; `open(2)` is the only check) — a probe-only override that
 pins the corpus for the local bootstrap sandbox. Any miss — open
 failure, read failure, or an empty file — is the "cannot execute" class:
 one error line and exit **127**, before the proxy is born. The artifact's length `N` — the byte count of exactly this read,
@@ -807,7 +807,7 @@ spawn report (§3.4) — **not** part of the frame lane (§3.5):
      before any command byte moves;
    * at the **exec-request position** the master writes the
      `ExecRequest` frame in one write (code `18`, the u32-BE command
-     block length, the NUL-joined block) — the length gate and the
+     block length, the NUL-joined block) — the length check and the
      byte-model judgment are the remote's (§3.3 step d);
    * at the **exec-reply position** the master reads the one-of-two:
      the lengthless `ExecAck` (`20`) continues into the
@@ -855,8 +855,8 @@ report ever follows a NAK.
 
 #### 4.3.5 The confirmation phase
 
-Select-gated on `[proxy stdout, death pipe read]`, before the TTY ever
-occurs in the list; no polling of the child, no timeout:
+The poll list holds only `[proxy stdout, death pipe read]`, before the TTY
+ever occurs in the list; no polling of the child, no timeout:
 
 * on a poll-ready channel read: the read is the spawn report (§3.4),
   as a one-of-two — no accumulator, no seed (the exec-reply read
@@ -867,7 +867,7 @@ occurs in the list; no polling of the child, no timeout:
     report's code**;
   * EOF on the lane before the frame is complete — log `remote sent
     no confirmation: channel closed`, **return 125**;
-  * a wrong code byte, a `SpawnFault` refused at its length gate
+  * a wrong code byte, a `SpawnFault` refused at its length check
     (`MAX_SPAWN_FAULT`, §3.4), or a truncated payload — the same line
     and status as the EOF arm: **return 125**;
 * on a poll-ready death pipe: drain the wake byte;
@@ -986,9 +986,9 @@ Parse: `qrsh -s [-d]` — exactly one token, `-s`, or two, `-s -d`;
 anything else is a usage error (one line to stderr,
 `qrsh: remote: usage: qrsh -s [-d]`, exit 1 — under the real service
 launch the line lands on the caller's terminal, outside the frame lane).
-The process display name is set first (§4.2); the log gate defaults
-closed and opens under `-d`; then — **before the command handshake, so
-a refused command still shows it** — the un-gated start line
+The process display name is set first (§4.2); debug logging is off by
+default and opens under `-d`; then — **before the command handshake, so
+a refused command still shows it** — the unconditional start line
 `Started with arguments: <argv>`.
 
 #### 4.4.2 The command handshake (remote side)
@@ -1005,7 +1005,7 @@ steps a and d on the remote side):
    traffic is synchronous): code `18`, the u32-BE command block
    length, then exactly the promised bytes. Every read failure is a
    refusal.
-3. Judge the frame, in order: the length gate first — `N > 4 MiB`
+3. Judge the frame, in order: the length check first — `N > 4 MiB`
    (`MAX_CMD_BLOCK`) ⇒ **refusal before any payload byte moves** —
    then the byte model (§3.3): the block must end in `0x00`; an
    empty block has no final byte at all and fails the same way;
@@ -1039,7 +1039,7 @@ Sequence:
 1. **The err lane** — opened *before* the fork: its **write end is
    CLOEXEC**, so a successful `exec` closes it automatically — the EOF
    on the read end *is* "exec succeeded". The read end is non-blocking
-   from birth (the gate's death-wake branch must be able to drain it
+   from birth (the err-lane phase's death-wake branch must be able to drain it
    without blocking — a signal-death child writes nothing). Pipe
    construction or flag-plumbing failure ⇒ the boot-failure report
    class (a `SpawnFault` code `126`, message
@@ -1066,20 +1066,20 @@ Sequence:
    * **parent side**: closes the child-side ends — and **its own copy
      of the err lane's write end** (its closing, here, and at the
      child's exec, is exactly what makes *EOF == exec succeeded*; a
-     parent-held write end would keep the lane open and starve the gate
+     parent-held write end would keep the lane open and starve the err-lane
      of the only clean outcome); one **defensive non-blocking
      `waitpid`** right after spawn (an instant exec failure must not
      make anything wait on a quiet pipe forever); a `fork()` failure
      itself ⇒ the same boot-failure report class (process exit 1,
-     §4.4.4); then the gate.
+     §4.4.4); then the err-lane phase.
 
-#### 4.4.4 The gate
+#### 4.4.4 The err-lane phase
 
 The parent's spawn-outcome decision: `poll([err lane read, death pipe])`
 — no spinning, no timeout. Whichever read is ready first, the
 resolution is read off **the err lane's content**, and both branch
 orders land on the same table — finite alphabet, one read settles it,
-which bounds the gate by construction (D2-compliant):
+which bounds the phase by construction (D2-compliant):
 
 | Err-lane read | Resolution |
 |---|---|
@@ -1118,10 +1118,10 @@ The report leaves here, at the fork decision — before the session's
   there (the master side gone) is the handler class: `the
   confirmation channel died before the session`, return **1**. On
   success: the debug line `Sent confirmation on channel 1: 0
-  (clean)`, the un-gated start line `Started <cmd>`, and the session
+  (clean)`, the unconditional start line `Started <cmd>`, and the session
   loop.
 * **Fault resolution** — the error line in the role's log (the
-  report's message, un-gated), then the `SpawnFault` (code `22`,
+  report's message, unconditional), then the `SpawnFault` (code `22`,
   payload: the `u16` code head + the message) written
   best-effort — a write failure is ignored; the report is the
   report, and the process exits with its own `process_exit`
@@ -1199,11 +1199,11 @@ branch order: (1) child stdout → (2) child stderr → (3) child death
    |---|---|---|---|
    | `ENOENT`, `EACCES`, `ENOEXEC` from `execve` | **127** | `cannot execute <cmd>: no such file or directory` | 0 |
    | any other errno from `execve` (incl. `E2BIG`) | **126** | `cannot execute <cmd>: exec failed` | 0 |
-   | a non-`{1,2}` byte at either gate position (corrupt lane) | **126** | `child died before exec` | **1** |
+   | a non-`{1,2}` byte at either err-lane read (corrupt lane) | **126** | `child died before exec` | **1** |
 
    `<cmd>` is the command list in the display form of §4.1 (quote-safe,
    ellipsized). A child that *died* without writing a byte leaves the
-   lane at EOF: the gate settles clean (the session loop then reports
+   lane at EOF: the err-lane phase settles clean (the session loop then reports
    the child's real status) — so the third row fires only on a genuine
    non-`{1,2}` lane byte.
 4. `setsid()` runs in the child **before** `execve`: own session and
@@ -1283,7 +1283,7 @@ suffix (`master`/`remote`) — journal filters key on
   opened, or a send fails, the lines vanish silently — **logging never
   is a failure surface for the session**.
 * **Priority** — facility `user`; `info` (6), `debug` (7), `err` (3).
-* **Gating (normative):** on **both** roles the `info` and `error`
+* **Emission (normative):** on **both** roles the `info` and `error`
   lines fire on the default path; the `debug` lines fire only under
   `-d`.
 * **Master line inventory.** Default path: `Started with arguments …`;
@@ -1421,7 +1421,8 @@ qrsh (repo root)                 the crate (Cargo.toml + Cargo.lock);
                                  whole program
     remote.rs                    the remote role (§4.4): the pinned face,
                                  the handshake remote side, the child
-                                 boot and gate, the session loop
+                                 boot and the err-lane phase (`gate`),
+                                 the session loop
     master.rs                    the master role (§4.3): the parse, the
                                  artifact read, the helper-line
                                  generation, the proxy spawn, the
@@ -1429,7 +1430,7 @@ qrsh (repo root)                 the crate (Cargo.toml + Cargo.lock);
   Makefile (root)                `client` (the artifact: static build,
                                  static-link check, size audit, build-
                                  log line, bin/ install), `test` (the
-                                 non-Qubes gate, dual lane),
+                                 non-Qubes suite, dual lane),
                                  `test-qubes VM=<vm>` (the Qubes matrix,
                                  dual lane), dist/rpm/srpm/install
   qrsh.spec                        the distro build recipe
@@ -1450,17 +1451,18 @@ CLOEXEC flag plumbing, the two `sigaction` wiring sites, the
 close-everything sweep, the syslog dgram socket, `_exit`. Each `unsafe`
 block carries its invariant comment; the comments, together, are the
 review scope. **Any `unsafe` block anywhere else in the crate is a
-review stop** — the QA gate asserts it mechanically (§5.3).
+review stop** — the QA check asserts it mechanically (§5.3).
+PLACEHOLDER_NO_MATCH
 
-### 5.3 The QA gate (code-level, machine-enforced)
+### 5.3 The QA check (code-level, machine-enforced)
 
-The gate scans `src/**/*.rs` + `Cargo.toml` only (comments **included**
-for the forbidden gate — the commit discipline is that a forbidden
+The check scans `src/**/*.rs` + `Cargo.toml` only (comments **included**
+for the forbidden check — the commit discipline is that a forbidden
 pattern may not be *written*, even in a comment; the `tests/` directory
-itself is outside the gate — the harness legitimately uses the
-families it forbids; the gate polices the artifact, not its probe
+itself is outside the check — the harness legitimately uses the
+families it forbids; the check polices the artifact, not its probe
 environment). Matching is hand-rolled substring/word-boundary — no
-regex crate in the repo (the forbidden gate would notice).
+regex crate in the repo (the forbidden check would notice).
 
 **Forbidden — zero hits anywhere:**
 
@@ -1527,7 +1529,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   distro's crate registry. There is one non-production cargo target —
   the test-only fake proxy — and it is declared as a `[[bin]]` test
   artifact, outside the production `src/` tree and outside the QA
-  gate's production surface.
+  check's production surface.
 * **Install:** `make client` builds the artifact (the static-link and
   size checks above) and the build-log line; the distro install is the
   spec's `%cargo_install` with `0755` on the binary.
@@ -1560,7 +1562,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   UTF-8 reaches the child byte-for-byte — the child echoes its own
   argv), the unterminated-block refusal, the empty-block refusal
   (`N = 0`), the capacity refusal (`N = 4 MiB + 1`: the `ExecNAK` at
-  the frame's length gate, **before any payload byte moves** — no
+  the frame's length check, **before any payload byte moves** — no
   spawn report follows the NAK),
   and the per-argument `E2BIG` row (announce exactly 4 MiB as one
   argument: the handshake completes, `execve` fails at the kernel
@@ -1598,7 +1600,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   survivors allowed are the user-command orphans the no-`killpg` clause
   documents (§4.6). Where the journal is not readable from the test
   user, the audit reports **SKIP** — never fail.
-* **The Qubes matrix** (gated on `QUBES_TEST_VM`; without a host it
+* **The Qubes matrix** (requires `QUBES_TEST_VM`; without a host it
   skips, never fails) — the full master → proxy → remote → child chain
   against a real, disposable or expendable domain, rows T8–T17: the
   incident, the channel/EOF ends, the status propagation (42/137/0),
@@ -1608,9 +1610,9 @@ unsafe blocks                  all in src/procx.rs (containment)
 
 ### 5.6 Acceptance criteria (definition of done)
 
-* **Build gate:** statically linked, lint-clean, the size within budget
+* **Build check:** statically linked, lint-clean, the size within budget
   and recorded in the build log.
-* **Pattern gate:** the forbidden list is zero and the required counts
+* **Pattern check:** the forbidden list is zero and the required counts
   hold (§5.3); `unsafe` containment verified (§5.2).
 * **Probe lane:** the pinned remote suite green — all `t1`..`t7b`,
   `tsig`, `p10`, `psn` (the display pins), the master end-to-end green,

@@ -3,7 +3,7 @@
 //!
 //! Drives `qrsh` against a REAL Qubes domain over the
 //! real qrexec-client-vm proxy — the full master -> proxy -> remote ->
-//! child chain, no fakes.  Gate: the target domain name comes from
+//! child chain, no fakes.  Requirement: the target domain name comes from
 //!
 //!     QUBES_TEST_VM=<vm-name>      (or: make test-qubes VM=<vm-name>)
 //!

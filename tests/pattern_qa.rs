@@ -1,12 +1,12 @@
-//! pattern_qa.rs — the code-level QA gate (spec section 5.3 — the
-//! DoD's pattern gate, section 5.6).
+//! pattern_qa.rs — the code-level QA check (spec section 5.3 — the
+//! definition of done's pattern check, section 5.6).
 //!
 //! The forbidden / required pattern lists, run over the crate source
-//! and Cargo.toml — comments INCLUDED for the forbidden gate (the
+//! and Cargo.toml — comments INCLUDED for the forbidden check (the
 //! same commit discipline the spec applies to the whole crate).
 //! Scope note: the scan covers `src/**/*.rs` + `Cargo.toml`
-//! ONLY — the tests/ directory itself is outside the gate (the
-//! harness legitimately uses threads it forbids; the gate polices
+//! ONLY — the tests/ directory itself is outside the check (the
+//! harness legitimately uses threads it forbids; the check polices
 //! the artifact, not its probe environment).
 //!
 //!   forbidden (zero hits anywhere, comments included):
@@ -29,7 +29,7 @@
 //!       unsafe blocks      all in src/procx.rs (containment)
 //!
 //! Hand-rolled substring / word-boundary matching throughout — no
-//! regex crate in this repo (the forbidden gate would notice).
+//! regex crate in this repo (the forbidden check would notice).
 
 mod common;
 
@@ -70,7 +70,7 @@ fn files<'a>() -> &'a Files {
             .iter()
             .map(|p| {
                 let text = std::fs::read_to_string(p)
-                    .unwrap_or_else(|e| panic!("QA gate cannot read {}: {e}", p.display()));
+                    .unwrap_or_else(|e| panic!("QA check cannot read {}: {e}", p.display()));
                 (
                     p.display().to_string(),
                     text.lines().map(String::from).collect(),

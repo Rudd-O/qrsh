@@ -10,16 +10,16 @@
 //! which is what the section 4.10.2/section 5.5 journal filter keys on
 //! by `SYSLOG_IDENTIFIER`.
 //!
-//! Gating (section 4.8, *normative* — the pinned line set
+//! Emission (section 4.8, *normative* — the pinned line set
 //! on both ends):
-//!   * every role opens the socket lazily and logs the un-gated
+//!   * every role opens the socket lazily and logs the unconditional
 //!     classes without the flag: both roles' `info` and
 //!     `error` lines fire on the default path (the remote's
 //!     default-path set: `Started with arguments`,
 //!     `Started <cmd>`, `child exited, status …`, the
 //!     error class);
-//!   * the `debug` class is the `-d`-gated superset on both roles
-//!     (the section 4.8 debug gate);
+//!   * the `debug` class fires only under `-d` on both roles
+//!     (section 4.8);
 //!   * if the syslog socket cannot be opened the lines vanish
 //!     silently — logging must never be a failure surface for the
 //!     session.
@@ -53,7 +53,7 @@ pub fn set_process_start(start: Instant) {
     let _ = START.set(start);
 }
 
-/// The `-d` gate, set at arg parse in both roles.
+/// The `-d` switch, set at arg parse in both roles.
 pub fn set_debug(flag: bool) {
     DEBUG.store(flag, Ordering::Relaxed);
 }
@@ -63,7 +63,7 @@ fn debug() -> bool {
 }
 
 /// Log fd acquisition, at most one per process (both roles call it
-/// lazily on their first un-gated line; the debug lines can reach it
+/// lazily on their first unconditional line; the debug lines can reach it
 /// first under `-d`).  Never a failure surface: on any miss the emu
 /// is simply closed.
 fn ensure_fd() -> RawFd {
@@ -116,7 +116,7 @@ fn emit_gated(ident: &str, prio: u32, msg: &str) {
     }
 }
 
-// --- master role (always open; the §4.8 set, no gate) --------------
+// --- master role (always open; the §4.8 line set) ------------------
 
 pub fn master_info(msg: &str) {
     emit(IDENT_MASTER, P_INFO, msg);

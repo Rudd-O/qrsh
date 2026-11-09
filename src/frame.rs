@@ -464,7 +464,7 @@ impl ControlFrame for ExecRequest {
     fn decode(fd: RawFd) -> Result<Self, FrameReadError> {
         let n = read_frame_size(fd)?;
         if n > MAX_CMD_BLOCK {
-            // the cap fires at the command block length gate: answer 125
+            // the cap fires at the command block length check: answer 125
             // and exit before transferring a single block byte (section
             // 3.3 step d)
             return Err(FrameReadError::FrameExpectationViolated(format!(
@@ -486,7 +486,7 @@ impl ControlFrame for ExecRequest {
 /// `quoted_ellipsized`-bounded (80 display characters) plus a fixed
 /// prefix, so even the multi-byte UTF-8 stretch of the ellipsized
 /// window fits with room to spare; a longer payload is lane
-/// garbage.  The gate fires at the length, before a payload byte is
+/// garbage.  The check fires at the length, before a payload byte is
 /// allocated — the command block's 4 MiB cap does not apply here, a
 /// spawn report is not a command block.  The clean report
 /// (`SpawnConfirmation`) is lengthless — nothing to cap.
@@ -531,7 +531,7 @@ impl ControlFrame for SpawnFault {
     fn decode(fd: RawFd) -> Result<Self, FrameReadError> {
         let n = read_frame_size(fd)?;
         if n > MAX_SPAWN_FAULT {
-            // the cap fires at the length gate, before a payload byte
+            // the cap fires at the length check, before a payload byte
             // is allocated
             return Err(FrameReadError::FrameExpectationViolated(format!(
                 "SpawnFault of {} bytes exceeds the {} byte cap",
