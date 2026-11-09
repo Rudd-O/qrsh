@@ -352,10 +352,148 @@ impl Protocol for Session {
 impl Session {
     /// The session run: the pinned-order start line (the clean
     /// confirmation already left in the spawn step, section
-    /// 4.4.5), then the single loop (section 4.4.6).
+    /// 4.4.5), then the single loop (section 4.4.6).  Wake order =
+    /// drain order: on the wake that ends the session the child's
+    /// output is delivered first, and any keystroke of that wake is
+    /// never framed (the same-wake invariant, section 2.3 D3).
     fn finish(self) -> Outcome {
         log::remote_info(&format!("Started {}", self.nice));
-        run_session_loop(self.pid, self.stdin_w, self.out_r, self.err_r, self.chld_rd)
+
+        let mut acc = FrameAcc::new();
+        let mut scratch = vec![0u8; MAX_MUX_READ];
+        let mut live = [true, true]; // stream 0 (child stdout), stream 1 (stderr)
+        let mut stdin_open = true; // child stdin sink alive
+                                   // the channel is the role's own stdio: stdin (0) is frame input,
+                                   // stdout (1) frame + confirmation output — the two are separate
+                                   // fds with separate roles, never one shared constant
+        let ch_in = 0i32;
+        let ch_out = 1i32;
+
+        loop {
+            // poll list order is the index ground: [0]=channel, [1]=child
+            // stdout, [2]=child stderr, [3]=death pipe — the branch bits
+            // below are that list, not the branch processing order
+            let ready = procx::poll_wait(&[ch_in, self.out_r, self.err_r, self.chld_rd]);
+            let mut channel_dead = false;
+
+            // (1) child stdout, (2) child stderr — the drain order
+            for (idx, stream, fd) in [(1usize, 0u16, self.out_r), (2usize, 1u16, self.err_r)] {
+                if !live[stream as usize] || !ready.has(idx) {
+                    continue;
+                }
+                match procx::read_some(fd, &mut scratch) {
+                    Ok(0) => {
+                        // EOF: close the fd, close-frame ONCE, out of poll
+                        live[stream as usize] = false;
+                        procx::close(fd);
+                        if frame::send_frame(ch_out, stream, false, &[]).is_err() {
+                            log::remote_error(&format!("can't close stream {stream} frame"));
+                            channel_dead = true;
+                            break;
+                        }
+                    }
+                    Ok(n) => {
+                        if frame::send_frame(ch_out, stream, true, &scratch[..n]).is_err() {
+                            // P10: the channel write failed — per-wake
+                            // guard, lose the rest of this wake only
+                            log::remote_error("channel write failed");
+                            channel_dead = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        log::remote_error("child output read failed");
+                        channel_dead = true;
+                        break;
+                    }
+                }
+            }
+
+            // (3) child death — the waitable end of the session; reaping
+            // lives at the wake, once, here (P5 — the only reaping site
+            // the remote end holds): abandon, don't drain; grand-children
+            // are orphaned, never group-killed (section 4.6 no-`killpg`)
+            if !channel_dead && ready.has(3) {
+                let _ = procx::read_some(self.chld_rd, &mut [0u8; 64]);
+                return match procx::waitpid_nb(self.pid) {
+                    Some(WaitStatus::Exited(c)) => {
+                        // the remote's one un-gated death line (section
+                        // 4.8: the status only — there is no closing pair
+                        // in the line set)
+                        log::remote_info(&format!("child exited, status {c}"));
+                        Outcome::Code(c)
+                    }
+                    Some(WaitStatus::Signaled(sig)) => {
+                        // the same single line for a signal death, with
+                        // the status in the -signum convention (section
+                        // 4.8: `child exited, status -N`)
+                        log::remote_info(&format!("child exited, status -{sig}"));
+                        Outcome::Child(WaitStatus::Signaled(sig))
+                    }
+                    // the defensive disagreement arm: the death byte
+                    // and the status must agree; a disagreement is a
+                    // defensive 1 (re-recorded, unreachable)
+                    None => Outcome::Code(1),
+                };
+            }
+
+            // (4) channel input — last: any keystroke in the fatal wake is
+            // never framed (the same-wake invariant)
+            if !channel_dead && ready.has(0) {
+                match procx::read_some(ch_in, &mut scratch) {
+                    Ok(0) => {
+                        // P6: channel EOF — the child's subtree is
+                        // orphaned; no `killpg` (section 4.6)
+                        log::remote_error("channel closed, child still alive");
+                        return Outcome::Code(1);
+                    }
+                    Ok(n) => {
+                        acc.extend(&scratch[..n]);
+                        while let Some(f) = acc.pop() {
+                            if !f.active {
+                                // P7/P8: close frame — the child's stdin
+                                // closes once; repeated closes are no-ops,
+                                // never errors; a stream-1 close has
+                                // nothing to close (the master no longer
+                                // speaks stream 1)
+                                if f.stream == 0 && stdin_open {
+                                    procx::close(self.stdin_w);
+                                    stdin_open = false;
+                                    log::remote_debug("child stdin closed by peer");
+                                }
+                                continue;
+                            }
+                            if f.stream == 0 {
+                                if stdin_open {
+                                    // P9: keyboard → child stdin, under
+                                    // the EPIPE demotion contract (close +
+                                    // drop, continue — never fatal)
+                                    if procx::write_all(self.stdin_w, f.body).is_err() {
+                                        log::remote_debug("child stdin dead");
+                                        procx::close(self.stdin_w);
+                                        stdin_open = false;
+                                    }
+                                }
+                                // a stream-0 frame with the sink dropped is
+                                // discarded, never an error
+                            }
+                            // stream 1 and any other stream number:
+                            // discarded silently, per P11 — signals are
+                            // a master-local event and no stream-1 frame
+                            // crosses the channel any more
+                        }
+                    }
+                    Err(_) => {
+                        // a channel read anomaly (EINTR is re-read inside
+                        // `read_some`): log and re-wake — this branch is
+                        // last, so the session-liveness flag has nothing
+                        // left to guard; the real exits are the P5 death
+                        // wake and the channel EOF above
+                        log::remote_error("channel read failed");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -663,153 +801,5 @@ fn read_gate(err_r: RawFd) -> GateRead {
         Ok(_) => GateRead::Byte(buf[0]),
         Err(libc::EAGAIN) => GateRead::Again,
         Err(_) => GateRead::Fault,
-    }
-}
-
-/// The single loop (section 4.4.6).
-/// Wake order = drain order: on the wake that ends the session the
-/// child's output is delivered first, and any keystroke of that wake
-/// is never framed (the same-wake invariant, section 2.3 D3).
-fn run_session_loop(
-    pid: libc::pid_t,
-    stdin_w: RawFd,
-    out_r: RawFd,
-    err_r: RawFd,
-    chld_rd: RawFd,
-) -> Outcome {
-    let mut acc = FrameAcc::new();
-    let mut scratch = vec![0u8; MAX_MUX_READ];
-    let mut live = [true, true]; // stream 0 (child stdout), stream 1 (stderr)
-    let mut stdin_open = true; // child stdin sink alive
-                               // the channel is the role's own stdio: stdin (0) is frame input,
-                               // stdout (1) frame + confirmation output — the two are separate
-                               // fds with separate roles, never one shared constant
-    let ch_in = 0i32;
-    let ch_out = 1i32;
-
-    loop {
-        // poll list order is the index ground: [0]=channel, [1]=child
-        // stdout, [2]=child stderr, [3]=death pipe — the branch bits
-        // below are that list, not the branch processing order
-        let ready = procx::poll_wait(&[ch_in, out_r, err_r, chld_rd]);
-        let mut channel_dead = false;
-
-        // (1) child stdout, (2) child stderr — the drain order
-        for (idx, stream, fd) in [(1usize, 0u16, out_r), (2usize, 1u16, err_r)] {
-            if !live[stream as usize] || !ready.has(idx) {
-                continue;
-            }
-            match procx::read_some(fd, &mut scratch) {
-                Ok(0) => {
-                    // EOF: close the fd, close-frame ONCE, out of poll
-                    live[stream as usize] = false;
-                    procx::close(fd);
-                    if frame::send_frame(ch_out, stream, false, &[]).is_err() {
-                        log::remote_error(&format!("can't close stream {stream} frame"));
-                        channel_dead = true;
-                        break;
-                    }
-                }
-                Ok(n) => {
-                    if frame::send_frame(ch_out, stream, true, &scratch[..n]).is_err() {
-                        // P10: the channel write failed — per-wake
-                        // guard, lose the rest of this wake only
-                        log::remote_error("channel write failed");
-                        channel_dead = true;
-                        break;
-                    }
-                }
-                Err(_) => {
-                    log::remote_error("child output read failed");
-                    channel_dead = true;
-                    break;
-                }
-            }
-        }
-
-        // (3) child death — the waitable end of the session; reaping
-        // lives at the wake, once, here (P5 — the only reaping site
-        // the remote end holds): abandon, don't drain; grand-children
-        // are orphaned, never group-killed (section 4.6 no-`killpg`)
-        if !channel_dead && ready.has(3) {
-            let _ = procx::read_some(chld_rd, &mut [0u8; 64]);
-            return match procx::waitpid_nb(pid) {
-                Some(WaitStatus::Exited(c)) => {
-                    // the remote's one un-gated death line (section
-                    // 4.8: the status only — there is no closing pair
-                    // in the line set)
-                    log::remote_info(&format!("child exited, status {c}"));
-                    Outcome::Code(c)
-                }
-                Some(WaitStatus::Signaled(sig)) => {
-                    // the same single line for a signal death, with
-                    // the status in the -signum convention (section
-                    // 4.8: `child exited, status -N`)
-                    log::remote_info(&format!("child exited, status -{sig}"));
-                    Outcome::Child(WaitStatus::Signaled(sig))
-                }
-                // the defensive disagreement arm: the death byte
-                // and the status must agree; a disagreement is a
-                // defensive 1 (re-recorded, unreachable)
-                None => Outcome::Code(1),
-            };
-        }
-
-        // (4) channel input — last: any keystroke in the fatal wake is
-        // never framed (the same-wake invariant)
-        if !channel_dead && ready.has(0) {
-            match procx::read_some(ch_in, &mut scratch) {
-                Ok(0) => {
-                    // P6: channel EOF — the child's subtree is
-                    // orphaned; no `killpg` (section 4.6)
-                    log::remote_error("channel closed, child still alive");
-                    return Outcome::Code(1);
-                }
-                Ok(n) => {
-                    acc.extend(&scratch[..n]);
-                    while let Some(f) = acc.pop() {
-                        if !f.active {
-                            // P7/P8: close frame — the child's stdin
-                            // closes once; repeated closes are no-ops,
-                            // never errors; a stream-1 close has
-                            // nothing to close (the master no longer
-                            // speaks stream 1)
-                            if f.stream == 0 && stdin_open {
-                                procx::close(stdin_w);
-                                stdin_open = false;
-                                log::remote_debug("child stdin closed by peer");
-                            }
-                            continue;
-                        }
-                        if f.stream == 0 {
-                            if stdin_open {
-                                // P9: keyboard → child stdin, under
-                                // the EPIPE demotion contract (close +
-                                // drop, continue — never fatal)
-                                if procx::write_all(stdin_w, f.body).is_err() {
-                                    log::remote_debug("child stdin dead");
-                                    procx::close(stdin_w);
-                                    stdin_open = false;
-                                }
-                            }
-                            // a stream-0 frame with the sink dropped is
-                            // discarded, never an error
-                        }
-                        // stream 1 and any other stream number:
-                        // discarded silently, per P11 — signals are
-                        // a master-local event and no stream-1 frame
-                        // crosses the channel any more
-                    }
-                }
-                Err(_) => {
-                    // a channel read anomaly (EINTR is re-read inside
-                    // `read_some`): log and re-wake — this branch is
-                    // last, so the session-liveness flag has nothing
-                    // left to guard; the real exits are the P5 death
-                    // wake and the channel EOF above
-                    log::remote_error("channel read failed");
-                }
-            }
-        }
     }
 }
