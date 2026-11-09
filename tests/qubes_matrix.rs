@@ -260,7 +260,7 @@ fn journal_default_set_ok(lines: &[String], cmd_word: &str, rc: i32) -> bool {
 
 /// Filesystem snapshot lines (path + inode) under the ephemeral trees
 /// the helper may stage into (/run/user/$EUID first, then /tmp,
-/// /var/tmp — spec section 3.2.2).
+/// /var/tmp — wire spec section 3.2.2).
 fn fs_snapshot_in_vm(vm: &str) -> Vec<String> {
     let (rc, out, err, sec) = in_session(
         vm,

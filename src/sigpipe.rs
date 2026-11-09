@@ -11,7 +11,7 @@
 //! excuse to reach for the first kernel facility.  There is no other
 //! self-pipe any more: signals are a master-local event, and no
 //! signal lane crosses the channel (spec section 4.3.6; the master's
-//! stream-1 lane is no-traffic, section 3.5.2).
+//! stream-1 lane is no-traffic, wire spec section 3.5.2).
 
 use std::os::unix::io::RawFd;
 

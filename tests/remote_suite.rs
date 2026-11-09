@@ -2,7 +2,7 @@
 //! T1..T7b plus the supplemental p10 channel-loss spin regression.
 //! The remote role is driven over a pair of
 //! pipes that stand in for the qrexec channel; the handshake is the
-//! section 3.3 boot traffic; frames are injected on the remote's
+//! wire spec section 3.3 boot traffic; frames are injected on the remote's
 //! stdin and read back from its stdout; the channel is closed
 //! (EOF) to end the session -- exactly what a qrexec-client-vm proxy
 //! would do.  The launch is the DIRECT executable form (`qrsh -s
@@ -21,8 +21,8 @@ use common::{
 
 // psn: what a remote `ps` must show mid-session (spec section 5.5,
 // the native pin -- the launch form IS the minimal form, and the
-// session command does not ride argv at all, in-channel, section
-// 3.3):
+// session command does not ride argv at all, in-channel, wire
+// spec section 3.3):
 //   /proc/<pid>/cmdline == `qrsh -s -d` (byte-exact -- the command
 //       is invisible to `ps`, no rewritten text either)
 //   /proc/<pid>/comm    == `qrsh`, the pinned runtime identity
@@ -447,7 +447,7 @@ fn p10_channel_loss_spin() {
 
 // psn: what a local `ps` sees on the remote mid-session (spec
 // section 5.5): the launch IS the minimal form, and the session
-// command does not ride argv at all (in-channel, section 3.3), so
+// command does not ride argv at all (in-channel, wire spec section 3.3), so
 // the case pins the native short identity -- /proc/<pid>/cmdline
 // must read exactly `qrsh -s -d` (the command is invisible to `ps`)
 // and /proc/<pid>/comm the pinned name `qrsh`.  The case launches

@@ -142,11 +142,11 @@ pub fn write_all(fd: RawFd, buf: &[u8]) -> Result<usize, i32> {
 }
 
 /// Invariant: the ONE `libc::writev` call site in the crate (spec
-/// section 5.3: `writev — 1 (send_frame, section 3.5.4)`).  Header and
-/// payload leave the frame lane in one atomic pair; the partial-write
-/// loop (section 5.2) drains up to
-/// two buffers.  Errors propagate for the per-sink policy; a failed
-/// write may never tear the header from its payload.
+/// section 5.3: `writev — 1 (send_frame, wire spec section 3.5.4)`).
+/// Header and payload leave the frame lane in one atomic pair; the
+/// partial-write loop (section 5.2) drains up to two buffers.
+/// Errors propagate for the per-sink policy; a failed write may
+/// never tear the header from its payload.
 pub fn writev_all(fd: RawFd, a: &[u8], b: &[u8]) -> Result<usize, i32> {
     let total = a.len() + b.len();
     // Re-lay the stack iovecs from `done` every round: no per-slice

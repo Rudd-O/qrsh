@@ -17,10 +17,11 @@
 //! `EOF` on the read end; a failure leaves one classified byte).  The
 //! parent is the sole writer of the confirmation for the whole role.
 //!
-//! Refusals before spawn (section 4.4.2): the command handshake's (§3.3)
-//! one refusal class — a command block length over the 4 MiB cap, an
-//! EOF before the command block or the promised bytes completes
-//! (including `N = 0`), a block without its terminating NUL — ⇒ the
+//! Refusals before spawn (section 4.4.2): the command handshake's
+//! one refusal class (wire spec §3.3) — a command block length over the
+//! 4 MiB cap, an EOF before the command block or the promised bytes
+//! completes (including `N = 0`), a block without its terminating
+//! NUL — ⇒ the
 //! lengthless `ExecNAK` frame on the channel,
 //! one line to the caller's stderr, `exit(125)`, no spawn report,
 //! ever; the master side reads that NAK (or, at the same point,
@@ -29,7 +30,7 @@
 //! the frame lane (no-trace-clean, section 1.3 goal 4).  The command
 //! itself is raw bytes end to
 //! end: no UTF-8 check, no re-encoding — the kernel's `MAX_ARG_STRLEN`
-//! at `execve()` time is the only per-argument limit (§3.3: kernel
+//! at `execve()` time is the only per-argument limit (wire spec §3.3: kernel
 //! judges).
 
 use std::ffi::{OsStr, OsString};
@@ -45,7 +46,7 @@ use crate::sigpipe;
 
 /// The `-s` probe CLI face is a pinned contract (section 4.4.1):
 /// `qrsh -s [-d]` — **no trailing tokens at all**: under
-/// the session command rides the channel (the §3.3 handshake),
+/// the session command rides the channel (the wire spec §3.3 handshake),
 /// never the argv.  Anything else is a usage error: one line to
 /// stderr, `exit 1` (the crash class — the remote's own terminal is
 /// the caller's; it never reaches the call VM's journal under the
@@ -76,11 +77,11 @@ pub fn parse_args(args: &[OsString]) -> Result<bool, &'static str> {
 /// ```text
 /// Start ──▶ Parsed ──▶ Handshake ──▶ Spawn ──▶ Session (terminal)
 ///  the face   the start line            the session
-///  the §3.3 handshake           the child boot
+///  the wire spec §3.3 handshake           the child boot
 /// ```
 ///
 /// Parse the pinned `-s [-d]` face, take the command
-/// off the channel in the §3.3 handshake (the "refuse" classes live
+/// off the channel in the wire spec §3.3 handshake (the "refuse" classes live
 /// there), boot the child (section 4.4.3), send the one clean
 /// confirmation, then run the single loop (section 4.4.6).
 /// Each state does its phase's work and produces the next state —
@@ -155,7 +156,7 @@ impl Protocol for Parsed {
     }
 }
 
-/// State 2: the §3.3 command handshake (section 4.4.2) — the command
+/// State 2: the wire spec §3.3 command handshake (section 4.4.2) — the command
 /// received off the channel, start to final ack: the `Ready` frame
 /// write, the `ExecRequest` frame read, the exec reply — a lengthless
 /// `ExecAck` (accepted) or `ExecNAK` (refused).  The handshake runs
@@ -163,7 +164,7 @@ impl Protocol for Parsed {
 /// channel is plain stdio (`0` in, `1` out) — the same lane the
 /// frames will use — so no channel member rides the state.
 ///
-/// One refusal class (section 4.4.2, section 3.3): each refusal
+/// One refusal class (section 4.4.2, wire spec section 3.3): each refusal
 /// answers the `ExecNAK` frame on the channel, one line to the
 /// caller's stderr, and settles 125 through the caller — no
 /// confirmation is ever sent.
@@ -176,7 +177,7 @@ impl Protocol for Handshake {
     type Next = Spawn;
 
     fn step(self) -> Result<Spawn, Outcome> {
-        // section 4.4.2 / section 3.3: the command handshake, start
+        // section 4.4.2 / wire spec section 3.3: the command handshake, start
         // to final ack — the only boot-phase conversation this role
         // speaks; it runs BEFORE the death pipe exists and before the
         // child is born (section 4.4.2): the `Ready` frame write (the
@@ -197,12 +198,12 @@ impl Protocol for Handshake {
         }
 
         // step b: command read from the master, acked or NAKed here.
-        // One refusal class (section 4.4.2, section 3.3): a command block
-        // length over the 4 MiB cap, an EOF before the promised bytes
-        // completes (including `N = 0`), a block without its terminating
-        // NUL.  Each sends the lengthless `ExecNAK` frame, one line to
-        // stderr (the caller's call), and exits 125 through the caller —
-        // no spawn report is ever sent.
+        // One refusal class (section 4.4.2, wire spec section 3.3):
+        // a command block length over the 4 MiB cap, an EOF before the
+        // promised bytes completes (including `N = 0`), a block without
+        // its terminating NUL.  Each sends the lengthless `ExecNAK`
+        // frame, one line to stderr (the caller's call), and exits 125
+        // through the caller — no spawn report is ever sent.
         let cmd = match ExecRequest::try_read(0) {
             Err(e) => {
                 refusal_report(&format!("master command rejected: {e}"));
@@ -245,7 +246,7 @@ fn refusal_report(line: &str) {
 /// lane the frames will use — so no channel member rides the state.
 struct Spawn {
     /// The decoded command block — the `ExecRequest` payload the
-    /// handshake received (section 3.3).
+    /// handshake received (wire spec section 3.3).
     cmd: Vec<OsString>,
 }
 
@@ -645,7 +646,7 @@ fn child_side(cmd: &[OsString], err_w: RawFd, ks_r: RawFd, co_w: RawFd, ce_w: Ra
     // everything except `err_w` itself (its classified byte is the
     // failure report, invariant 3; its CLOEXEC is the success signal)
     procx::close_all_but_stdio(err_w);
-    // the raw-byte pass-through (section 3.3): the
+    // the raw-byte pass-through (wire spec section 3.3): the
     // handshake's decoded bytes are the `execve` bytes — no re-
     // encoding, no check
     let argv: Vec<&OsStr> = cmd.iter().map(OsString::as_os_str).collect();

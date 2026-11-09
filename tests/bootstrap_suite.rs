@@ -16,14 +16,14 @@
 //!       stream-#0 carries `L1\n`; the pre/post filesystem snapshot
 //!       diff under /tmp /var/tmp /run/user/$EUID is empty; mid-session
 //!       the remote's /proc/<pid>/exe reads `(deleted)` (fileless,
-//!       section 3.2); the 8 s flight makes the remote observable
+//!       wire spec section 3.2); the 8 s flight makes the remote observable
 //!       under /proc mid-session, and the session ends with exactly
 //!       the default-path journal set over its own window
 //!   L2  lane-level short-N tamper (BSH_FAKE_TAMPER=short-n): the
 //!       length row must fire — 126, empty out/err
 //!   L3  the frozen-line shape assertion (section 5.5): BSH_FAKE_CAPTURE
 //!       records the helper's consumed logical line; byte-exact vs a
-//!       harness re-render of the section 3.2.2 template
+//!       harness re-render of the wire spec section 3.2.2 template
 //!
 //! The journal assertions SKIP (never fail) when the journal is
 //! unreadable from the test user at all (section 5.5's self-test: the
@@ -75,12 +75,12 @@ impl Rows {
 }
 
 // ------------------------------------------------------------------
-// the section 3.2.2 template, one constant (L3's byte-exact basis)
+// the wire spec section 3.2.2 template, one constant (L3's byte-exact basis)
 // ------------------------------------------------------------------
 // Mirrors src/master.rs's HELPER_BODY: the `<N>` placeholder is the
 // only field the master substitutes (it rides in two places — the
 // `head` length and the staged-length check); the command does not
-// appear on the line at all (section 3.2.2 — the tail is ` sh [-d]`,
+// appear on the line at all (wire spec section 3.2.2 — the tail is ` sh [-d]`,
 // nothing else).
 const TEMPLATE_BODY: &str = r#"d=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; head -c "<N>" >"$d/b" || { printf "\000\176\000\000\000\031""bootstrap failed: payload"; exit 126; }; chmod 700 "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "<N>" ] || { printf "\000\176\000\000\000\030""bootstrap failed: length"; exit 126; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; rmdir "$d" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; exec -a "qrsh" /proc/self/fd/3 -s "$@""#;
 

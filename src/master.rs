@@ -1,8 +1,8 @@
 //! master.rs — the master role (this spec section 4.3) plus the
 //! bootstrap deltas: the self-artifact read (section 4.3.2), the
-//! helper-line generation (section 3.2), the helper-line +
+//! helper-line generation (wire spec section 3.2), the helper-line +
 //! exactly-N-byte payload delivery, and the in-channel command
-//! handshake (section 3.3).
+//! handshake (wire spec section 3.3).
 //!
 //! The run is a typestate chain — `Start → ReadyForConnection →
 //! QrexecRunning → BootstrapDelivery → Handshake → AwaitSpawn →
@@ -18,9 +18,9 @@
 //! spawned in its own process group (the §2.2 `setpgid(0, 0)`).
 //! Its stdout is the channel; its stdin carries the boot data and
 //! the session frames; its stderr is left inherited — the calling
-//! terminal itself, where the script-side bash errors land (section
-//! 3.2.3 row 4: `noexec`, the one unwatchable edge, is *actionable*
-//! precisely because of this).
+//! terminal itself, where the script-side bash errors land (wire
+//! spec section 3.2.3 row 4: `noexec`, the one unwatchable edge, is
+//! *actionable* precisely because of this).
 //!
 //! Reaping sites (spec section 5.3 "the seven named places" — this
 //! end holds five): the defensive `waitpid(WNOHANG)` right after the
@@ -28,7 +28,7 @@
 //! which settles any pre-session lane failure — the delivery write,
 //! the readiness frame read, the exec-request write, the exec-reply
 //! read — on the proxy's status; the delivery position alone
-//! scrapes the §3.2.3 residue first and falls through); the
+//! scrapes the wire spec §3.2.3 residue first and falls through); the
 //! confirmation-phase early death; the P17 session-loop death
 //! branch; the P18 closeout (which holds the program's one
 //! permitted BLOCKING waitpid, section 4.3.7).
@@ -52,24 +52,25 @@ use crate::procx::{self, Spawn};
 use crate::protocol::{End, Outcome, Protocol};
 use crate::sigpipe;
 
-/// The §3.2 script body — one physical line, entirely inside its single
-/// quotes, containing NO `'` and no newlines (section 5.5: the harness
-/// consumes it as one logical line; the absence of any inner quote
-/// keeps every consumer unambiguous).  The only non-literal parts are
+/// The wire spec §3.2 script body — one physical line, entirely
+/// inside its single quotes, containing NO `'` and no newlines
+/// (section 5.5: the harness consumes it as one logical line; the
+/// absence of any inner quote keeps every consumer unambiguous).
+/// The only non-literal parts are
 /// `<N>` (it rides in two places — the `head` length and the
 /// staged-length check) and the `[ -d ]` slot (outside the quotes, after
-/// `sh`) — the two fields of section 3.2.2's substitution-only rule.
+/// `sh`) — the two fields of wire spec section 3.2.2's substitution-only rule.
 /// The command is NOT a helper argument: it is delivered in-channel
-/// after the artifact (section 3.3), so the line's last token is `sh`
+/// after the artifact (wire spec section 3.3), so the line's last token is `sh`
 /// (plus `-d`) itself.  `$EUID` stays literal: it is bash's own
-/// variable (section 3.2.1 "no `id` fork"), expanded by the bash that
+/// variable (wire spec section 3.2.1 "no `id` fork"), expanded by the bash that
 /// runs the script on the called VM.
 const HELPER_BODY: &str = r#"d=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; head -c "<N>" >"$d/b" || { printf "\000\176\000\000\000\031""bootstrap failed: payload"; exit 126; }; chmod 700 "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "<N>" ] || { printf "\000\176\000\000\000\030""bootstrap failed: length"; exit 126; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; rmdir "$d" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; exec -a "qrsh" /proc/self/fd/3 -s "$@""#;
 
-/// §3.2.2 generation: substitute `N` and wrap the body in
+/// wire spec §3.2.2 generation: substitute `N` and wrap the body in
 /// the canonical single line `exec bash -c '<script>' sh [-d]` (the
 /// command is not a helper argument; it is delivered in-channel,
-/// section 3.3).  The shape asserts are the machine guard for
+/// wire spec section 3.3).  The shape asserts are the machine guard for
 /// section 5.5 L3 (one quoted region, zero inner `'`, no embedded
 /// newlines, the trailing ` sh` / ` sh -d`, the ≤ 4 KiB budget, no
 /// drift in the constant).
@@ -107,7 +108,7 @@ struct ReadyForConnection {
     /// `-d` — this run's debug switch (section 4.8).
     debug: bool,
     /// `--exe <path>` (probe-only artifact source, section 4.3.2)
-    /// — an `OsString` path: under the raw-byte model (section 3.3)
+    /// — an `OsString` path: under the raw-byte model (wire spec section 3.3)
     /// there is no UTF-8 check on the CLI face, so arbitrary bytes are
     /// legal and judge themselves at `open(2)`.
     exe: Option<OsString>,
@@ -115,7 +116,7 @@ struct ReadyForConnection {
     /// it is a domain name, not a command).
     vm: OsString,
     /// The remote command as raw bytes — NUL-joined and delivered
-    /// in-channel (section 3.3); no codec, no check.
+    /// in-channel (wire spec section 3.3); no codec, no check.
     cmd: Vec<OsString>,
 }
 
@@ -127,7 +128,7 @@ enum ParseError {
 /// `qrsh [-d] [--exe <path>] <vm> <cmd...>`.  Flags are
 /// optional and order-insensitive; the first non-flag token is the
 /// VM name (arbitrary bytes — it is a domain name, not a command);
-/// the rest are the remote command, raw bytes (section 3.3): the
+/// the rest are the remote command, raw bytes (wire spec section 3.3): the
 /// master ships exactly the bytes it was given; an overlong or
 /// awkward argument is the kernel's to judge at `execve()` time,
 /// not the wire's.
@@ -201,7 +202,7 @@ fn read_artifact(exe: Option<&OsStr>) -> Result<Vec<u8>, String> {
 /// Start ──▶ ReadyForConnection ──▶ QrexecRunning ──▶ BootstrapDelivery
 ///  the CLI      the boot data prep    the fork    the boot delivery
 ///    ──▶ Handshake ──▶ AwaitSpawn ──▶ Session (terminal)
-///     the §3.3         the confirmation  the session loop
+///     the wire spec §3.3      the confirmation  the session loop
 ///      handshake           phase
 /// ```
 ///
@@ -260,9 +261,10 @@ impl Protocol for ReadyForConnection {
         // section 4.3.2: the artifact the master delivers
         // is the artifact it runs (self, or the probe corpus under
         // `--exe`).  Its length is measured from this read at run time
-        // (no build-time length is saved for it) and published inside the
-        // helper (section 3.2); the script checks the staged file's byte
-        // count against it before any exec.
+        // (no build-time length is saved for it) and published
+        // inside the helper (wire spec section 3.2); the script
+        // checks the staged file's byte count against it before any
+        // exec.
         let payload = match read_artifact(self.exe.as_deref()) {
             Ok(p) => p,
             Err(msg) => {
@@ -270,12 +272,12 @@ impl Protocol for ReadyForConnection {
                 return Err(Outcome::Code(127));
             }
         };
-        // section 3.2.2: the helper line carries no command
+        // wire spec section 3.2.2: the helper line carries no command
         // at all — only the length `N` and the debug flag are substituted;
         // the command is delivered in-channel after the artifact.
         let line = build_helper_line(payload.len(), self.debug);
         // the command block the handshake will promise: the raw bytes of
-        // the caller's own argv, NUL-joined, no codec (section 3.3)
+        // the caller's own argv, NUL-joined, no codec (wire spec section 3.3)
 
         // the saved-stderr construction (section 2.4, the `dup(2)` row):
         // the original stderr untouched, a dup kept open as the stream-1 sink
@@ -343,7 +345,7 @@ struct QrexecRunning {
     /// The artifact bytes (section 4.3.2) — the exact `N` the helper
     /// line publishes.
     payload: Vec<u8>,
-    /// The helper line (section 3.2.2) — one quoted region, no
+    /// The helper line (wire spec section 3.2.2) — one quoted region, no
     /// command.
     line: String,
     argv: Vec<OsString>,
@@ -393,7 +395,7 @@ impl Protocol for QrexecRunning {
                 }
                 // fd 2 stays the calling terminal: the proxy's stderr
                 // (and with it the script-side bash diagnostics) never
-                // enters the frame lane (section 3.2.3 row 4)
+                // enters the frame lane (wire spec section 3.2.3 row 4)
                 procx::close_all_but_stdio(-1);
                 let prog = OsStr::new("qrexec-client-vm");
                 let shell = OsStr::new("qubes.VMShell");
@@ -448,7 +450,7 @@ struct BootstrapDelivery {
     /// The artifact bytes (section 4.3.2) — the exact `N` the helper
     /// line publishes, streamed after the helper line.
     payload: Vec<u8>,
-    /// The helper line (section 3.2.2) — the first boot-delivery
+    /// The helper line (wire spec section 3.2.2) — the first boot-delivery
     /// byte run, with its trailing newline.
     line: String,
     argv: Vec<OsString>,
@@ -481,11 +483,12 @@ impl Protocol for BootstrapDelivery {
         // service) hand the remainder of this stdin to the delivered
         // command (section 5.5).  A write failure here (EPIPE mid-boot —
         // the proxy died while the payload was being streamed) is the
-        // lane-dead class at the one position where the §3.2.3 residue
-        // is readable — the partial-delivery race (the remote fails
-        // after the helper line but before the artifact, the client
-        // relays the residue, then dies mid-stream) parks it on the
-        // lane with nothing read off it yet: scrape it first, and
+        // lane-dead class at the one position where the wire spec
+        // §3.2.3 residue is readable — the partial-delivery race
+        // (the remote fails after the helper line but before the
+        // artifact, the client relays the residue, then dies
+        // mid-stream) parks it on the lane with nothing read off it
+        // yet: scrape it first, and
         // with none to read fall through to the proxy-death report
         // (section 4.3.4 item 3) — the proxy's status is the report,
         // not the 125 silence.
@@ -520,25 +523,26 @@ impl Protocol for BootstrapDelivery {
     }
 }
 
-/// State 4: the boot is delivered — the command handshake (section
-/// 3.3, the section 4.3.4 second half): the readiness frame read
-/// (the remote proves it is on the lane before any command byte
-/// moves), the `ExecRequest` frame write (the code byte, the u32
-/// BE command block length, the NUL-joined argv block), then the
-/// exec reply frame read — a lengthless `ExecAck` (accepted) or
-/// `ExecNAK` (refused), read as a one-of-two by
-/// `frame::read_either` — all synchronous boot traffic on the lane
+/// State 4: the boot is delivered — the command handshake
+/// (wire spec section 3.3, the section 4.3.4 second half): the
+/// readiness frame read (the remote proves it is on the lane
+/// before any command byte moves), the `ExecRequest` frame write
+/// (the code byte, the u32 BE command block length, the NUL-joined
+/// argv block), then the exec reply frame read — a lengthless
+/// `ExecAck` (accepted) or `ExecNAK` (refused), read as a
+/// one-of-two by `frame::read_either` — all synchronous boot
+/// traffic on the lane
 /// the frames use (the `ExecRequest` frame rides the master->channel
 /// pipe, the exec reply rides channel->master back — the two
 /// distinct pipe ends); every lane-fault settles by the proxy-death
-/// report (section 4.3.4 item 3).  The §3.2.3 residue is pre-`Ready`
+/// report (section 4.3.4 item 3).  The wire spec §3.2.3 residue is pre-`Ready`
 /// only: the delivery position alone can read it whole (the
 /// readiness position's failed frame read has already consumed its
 /// code byte).  `AwaitSpawn` follows: the confirmation phase
 /// (section 4.3.5).
 struct Handshake {
     /// The NUL-joined command block the handshake promises
-    /// (section 3.3).
+    /// (wire spec section 3.3).
     argv: Vec<OsString>,
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
@@ -562,7 +566,7 @@ impl Protocol for Handshake {
 
     fn step(self) -> Result<AwaitSpawn, Outcome> {
         // --- the command handshake (section 4.3.4, second half /
-        // section 3.3): the readiness frame read (the remote proves
+        // wire spec section 3.3): the readiness frame read (the remote proves
         // it is on the lane before any command byte moves), the
         // ExecRequest frame write (the code byte, the u32 BE command
         // block length, the NUL-joined argv block), then the exec
@@ -580,7 +584,7 @@ impl Protocol for Handshake {
         // settle by the proxy-death report (section 4.3.4 item 3):
         // EOF — the lane closed; the refused-request race can land
         // here (the delivery write won, the proxy died before the
-        // readiness frame).  A wrong code byte — the parked §3.2.3
+        // readiness frame).  A wrong code byte — the parked wire spec §3.2.3
         // residue surfaces here as its leading byte (unknown control
         // frame code 0), which this failed read has already
         // consumed: the unframed shape is unreadable, no scrape.
@@ -689,7 +693,7 @@ impl Protocol for Handshake {
 /// `SpawnFault` (code + message), read as a one-of-two by
 /// `frame::read_either` — all-or-nothing, no accumulator: the remote
 /// writes it with one full-or-error write, so poll-ready on the lane
-/// means the frame (or its death) is on it (section 3.3: the
+/// means the frame (or its death) is on it (wire spec section 3.3: the
 /// confirmation follows the reply).  The proxy may die before the
 /// confirmation arrives; the two possibilities are distinguished,
 /// never polled.  There is no seed: the exec reply read (in
@@ -727,7 +731,7 @@ impl Protocol for AwaitSpawn {
         // one-of-two by frame::read_either — all-or-nothing, no
         // accumulator: the remote writes it with one full-or-error
         // write, so poll-ready on the lane means the frame (or its
-        // death) is on it (section 3.3: the confirmation follows the
+        // death) is on it (wire spec section 3.3: the confirmation follows the
         // reply).
         loop {
             let ready = procx::poll_wait(&[self.proxy_out, self.chld_rd]);
@@ -750,9 +754,9 @@ impl Protocol for AwaitSpawn {
                         return Err(Outcome::Code(1));
                     }
                     Err(_) => {
-                        // EOF before the frame completed: the §3.4
+                        // EOF before the frame completed: the wire spec §3.4
                         // "domain does not exist / the service did
-                        // not report" — including the section 3.2.3
+                        // not report" — including the wire spec section 3.2.3
                         // row 4 non-covered edges (where the calling
                         // terminal gets the bash stderr detail)
                         log::master_error("remote sent no confirmation: channel closed");
@@ -973,9 +977,9 @@ fn settle_conf(code: u16, msg: &[u8]) -> Outcome {
 }
 
 /// Scrape the channel→master lane to EOF and judge whether the dead
-/// remote's residue settles on a §3.4 confirmation.  Called from the
+/// remote's residue settles on a wire spec §3.4 confirmation.  Called from the
 /// delivery write only — the one boot-phase position where the
-/// §3.2.3 residue is readable whole (nothing has been read off the
+/// wire spec §3.2.3 residue is readable whole (nothing has been read off the
 /// lane yet).  Returns the parsed confirmation, or None.
 fn scrape_confirmation(ch_r: RawFd, scratch: &mut [u8]) -> Option<(u16, Vec<u8>)> {
     let mut acc: Vec<u8> = Vec::new();
@@ -996,7 +1000,7 @@ fn scrape_confirmation(ch_r: RawFd, scratch: &mut [u8]) -> Option<(u16, Vec<u8>)
 /// L2/L3): the proxy-death report, shared by all four pre-session
 /// positions — the delivery write (the bootstrap) and the readiness
 /// frame read, the exec-request write, the exec-reply read (the
-/// handshake).  The lane is not read here (the §3.2.3 residue is
+/// handshake).  The lane is not read here (the wire spec §3.2.3 residue is
 /// scraped at its own position — the delivery write, the one where
 /// it is readable); the proxy's own death is the report — a refused
 /// request (the real client's "Request refused") dies the proxy
@@ -1005,7 +1009,7 @@ fn scrape_confirmation(ch_r: RawFd, scratch: &mut [u8]) -> Option<(u16, Vec<u8>)
 /// settles on the proxy's status; only when that status is also
 /// unreadable (the defensive post-fork reap already took it — or
 /// the proxy is still alive, the wrong-frame protocol-violation
-/// case) does the §3.4 125 "no confirmation / the service did not
+/// case) does the wire spec §3.4 125 "no confirmation / the service did not
 /// report" silence class rule.  `context` names the failed
 /// position and the lane state — a closed lane (a write EPIPE, a
 /// read EOF) or a wrong frame on the lane — and rides both
@@ -1072,11 +1076,12 @@ mod tests {
     use std::os::unix::ffi::OsStringExt; // raw-byte test argvs
 
     /// The Appendix A corpus: an artifact of N = 1_048_576 bytes,
-    /// no `-d` — §3.2.2's canonical single line.
-    /// `$EUID` stays literal in the generated line (§3.2.1: bash's own
-    /// variable; the master cannot know the remote's UID).  The
-    /// session command does not appear on the line at all (§3.2.2): the
-    /// tail is ` sh` (or ` sh -d`).
+    /// no `-d` — wire spec §3.2.2's canonical single line.
+    /// `$EUID` stays literal in the generated line (wire spec
+    /// §3.2.1: bash's own variable; the master cannot know the
+    /// remote's UID).  The session command does not appear on the
+    /// line at all (wire spec §3.2.2): the tail is ` sh` (or
+    /// ` sh -d`).
     #[test]
     fn appendix_a_golden_line() {
         let got = build_helper_line(1_048_576, false);
@@ -1115,8 +1120,8 @@ mod tests {
     }
 
     /// Non-UTF-8 argv is raw-byte-legal (no UTF-8 check — the kernel
-    /// judges at `execve`, §3.3/§4.3.1): the `--exe` path and the
-    /// command arguments carry arbitrary bytes.
+    /// judges at `execve`; wire spec §3.3, section 4.3.1): the
+    /// `--exe` path and the command arguments carry arbitrary bytes.
     #[test]
     fn parse_raw_byte_argv() {
         let args: Vec<OsString> = vec![
@@ -1144,7 +1149,7 @@ mod tests {
         v.iter().map(|s| OsString::from(*s)).collect()
     }
 
-    /// The §3.4 confirmation wire shape: `!H` code + `!I` len + msg.
+    /// The wire spec §3.4 confirmation wire shape: `!H` code + `!I` len + msg.
     fn conf_wire(code: u16, msg: &[u8]) -> Vec<u8> {
         let mut w = Vec::new();
         w.extend_from_slice(&code.to_be_bytes());
@@ -1170,7 +1175,7 @@ mod tests {
         procx::close(rd);
 
         let (rd, wr) = procx::pipe().unwrap();
-        procx::close(wr); // pure EOF: the §3.2.3 row 4 degradation
+        procx::close(wr); // pure EOF: the wire spec §3.2.3 row 4 degradation
         assert_eq!(scrape_confirmation(rd, &mut [0u8; 8]), None);
         procx::close(rd);
 

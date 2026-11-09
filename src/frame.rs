@@ -1,21 +1,21 @@
-//! frame.rs — the wire contract (spec sections 3.4/3.5) and the
+//! frame.rs — the wire contract (wire spec sections 3.4/3.5) and the
 //! framing primitives both ends share.
 //!
-//! Normative constants (spec section 3.1):
+//! Normative constants (wire spec section 3.1):
 //!   * `MAX_MUX_READ = 128 * 1024`  — one read() scratch bound per end
 //!   * `PACKLEN = 8`                — the frame header width
 //!   * `PACKFORMAT "!HbIx"`         — stream u16 BE, active i8,
 //!     payload len u32 BE, one pad byte
 //!
-//! Framing rules (section 3.5.4, mandatory):
+//! Framing rules (wire spec section 3.5.4, mandatory):
 //!   * header + payload leave in ONE `writev` with a partial-write loop
 //!     (`send_frame` → `procx::writev_all`; a close frame is an 8-byte
 //!     header, written whole);
 //!   * reception is the frame accumulator below — never "read 8 bytes,
 //!     then read `ln`": a whole frame exists before any header decode
-//!     (section 3.5.4);
+//!     (wire spec section 3.5.4);
 //!   * repeatedly-arriving close frames (or data after close) are no-ops,
-//!     never errors (section 3.5.4; the policy table, section 2.5);
+//!     never errors (wire spec section 3.5.4; the policy table, section 2.5);
 //!     that discipline is enforced
 //!     by the call-sites, which carry the live-set, exactly once per
 //!     stream;
@@ -50,7 +50,7 @@ pub fn header(stream: u16, active: bool, payload_len: u32) -> [u8; PACKLEN] {
 }
 
 /// Decode an 8-byte header.  Only called by the accumulator, once a
-/// whole header is in place (section 3.5.4).
+/// whole header is in place (wire spec section 3.5.4).
 pub fn parse_header(h: &[u8; PACKLEN]) -> (u16, bool, u32) {
     let stream = ((h[0] as u16) << 8) | h[1] as u16;
     let active = h[2] != 0;
@@ -58,14 +58,14 @@ pub fn parse_header(h: &[u8; PACKLEN]) -> (u16, bool, u32) {
     (stream, active, len)
 }
 
-// --- the unframed §3.2.3 residue confirmation ---------------------------------
+// --- the unframed wire spec §3.2.3 residue confirmation ---------------------
 
 /// Decode a full unframed confirmation once the master has accumulated
 /// at least `6 + ln` bytes: returns `(retval, msg_bytes)`.  The shape
-/// is the §3.4 one (`!H retval`, `!I len`, exactly `len` bytes of
+/// is the wire spec §3.4 one (`!H retval`, `!I len`, exactly `len` bytes of
 /// message).  It is OFF the live wire now — the live spawn report is
 /// the framed `SpawnConfirmation`/`SpawnFault` pair — it survives as
-/// the dead boot script's fault residue: the §3.2.3 fail classes
+/// the dead boot script's fault residue: the wire spec §3.2.3 fail classes
 /// "land on this lane as confirmation 126 + msg" before the handshake
 /// begins, and the bootstrap-delivery scrape judges them with this.
 pub fn parse_confirmation(acc: &[u8]) -> Option<(u16, &[u8])> {
@@ -82,7 +82,7 @@ pub fn parse_confirmation(acc: &[u8]) -> Option<(u16, &[u8])> {
     Some((retval, &acc[6..total]))
 }
 
-// --- the frame accumulator (section 3.5.4) --------------------------------------
+// --- the frame accumulator (wire spec section 3.5.4) ------------------------
 
 /// A whole multiplex frame: stream number, active flag, payload
 /// (empty for close frames).  The accumulator is the reception side's
@@ -154,11 +154,12 @@ impl FrameAcc {
 // --- sending the frames out ---------------------------------------------------
 
 /// One multiplex frame: 8-byte header + payload, header and payload
-/// leave in ONE `writev` with the partial-write loop (section 3.5.4 — the
-/// B6 tear class).  `active=false` is a close frame: header only (no
-/// payload).  `EPIPE`/OSError propagate so the call-site applies its
-/// per-sink policy (P9 remote child-stdin, P10 remote channel, P12/P13
-/// master proxy-stdin, P15/P16 master local sinks).
+/// leave in ONE `writev` with the partial-write loop (wire spec
+/// section 3.5.4 — the B6 tear class).  `active=false` is a close
+/// frame: header only (no payload).  `EPIPE`/OSError propagate so the
+/// call-site applies its per-sink policy (P9 remote child-stdin,
+/// P10 remote channel, P12/P13 master proxy-stdin, P15/P16 master
+/// local sinks).
 pub fn send_frame(fd: RawFd, stream: u16, active: bool, payload: &[u8]) -> Result<(), i32> {
     let h = header(stream, active, payload.len() as u32);
     if payload.is_empty() {
@@ -465,8 +466,8 @@ impl ControlFrame for ExecRequest {
         let n = read_frame_size(fd)?;
         if n > MAX_CMD_BLOCK {
             // the cap fires at the command block length check: answer 125
-            // and exit before transferring a single block byte (section
-            // 3.3 step d)
+            // and exit before transferring a single block byte
+            // (wire spec section 3.3 step d)
             return Err(FrameReadError::FrameExpectationViolated(format!(
                 "ExecRequest of {} bytes exceeds the {} byte cap",
                 n, MAX_CMD_BLOCK,
@@ -492,14 +493,14 @@ impl ControlFrame for ExecRequest {
 /// (`SpawnConfirmation`) is lengthless — nothing to cap.
 pub(crate) const MAX_SPAWN_FAULT: usize = 1024;
 
-/// The §3.3 command block length cap, in bytes: `N <=
+/// The wire spec §3.3 command block length cap, in bytes: `N <=
 /// MAX_CMD_BLOCK` is legal, `N > MAX_CMD_BLOCK` is the clean-refusal
 /// class.
 pub(crate) const MAX_CMD_BLOCK: usize = 0x400_000; // 4 MiB
 
 // The spawn-report frames — the remote's report of the child-boot
-// outcome to the master; the framed successor of the §3.4
-// confirmation on the live path (section 3.3: it leaves after the
+// outcome to the master; the framed successor of the wire spec §3.4
+// confirmation on the live path (wire spec section 3.3: it leaves after the
 // exec reply, before any session frame).  Two frames, read as a
 // one-of-two by `read_either`: the lengthless `SpawnConfirmation`
 // (clean — `exec` succeeded, the session starts) and the

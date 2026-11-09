@@ -36,7 +36,8 @@
 //!                             fires — L2
 //!   BSH_FAKE_TAMPER=<other>   hook fault: report to stderr, exit 1
 //!
-//! Wire contract: the qrsh protocol (spec sections 1.2/3.3/5.5);
+//! Wire contract: the qrsh protocol (main spec sections 1.2/5.5,
+//! wire spec section 3.3);
 //! the argv is unchanged from the real proxy (`<vm>
 //! qubes.VMShell`); `<vm>` starting with "refuse" refuses — stderr
 //! 'Request refused', exit 125 (the M4 class).

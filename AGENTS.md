@@ -2,9 +2,12 @@
 
 One statically linked Rust binary, two roles: **master** (calling side, spawns
 `qrexec-client-vm <vm> qubes.VMShell`) and **remote** (called side, runs
-fileless from the artifact the master streams over the channel). The normative
-spec is `doc/specs/Main specification.md`; source comments cite its sections,
-and spec + README must match shipped behavior (definition of done, spec §5.6).
+fileless from the artifact the master streams over the channel). The
+normative specs are `doc/specs/Main specification.md` and the companion
+`doc/specs/Wire protocol.md` (the main spec's section 3 points there;
+source comments name that document "the wire spec").  Comments cite
+sections, and spec + README must match shipped behavior (definition of
+done, main spec §5.6).
 
 ## Commands
 
@@ -33,9 +36,9 @@ hosts need the glibc-static archives.
   remote), top-level catch-all, the single status point.
 - `src/master.rs` / `src/remote.rs` — the two roles (spec §4.3 / §4.4); each
   is one poll loop.
-- `src/frame.rs` — the wire contract (spec §3): frame header, control codes,
-  caps. `src/argv.rs` — the command codec: NUL-joined, 4 MiB cap, raw
-  `Vec<OsString>`.
+- `src/frame.rs` — the wire contract (wire spec §3): frame header,
+  control codes, caps. `src/argv.rs` — the command codec: NUL-joined,
+  4 MiB cap, raw `Vec<OsString>`.
 - `src/procx.rs` — all syscalls, the only `unsafe`. `src/log.rs` — syslog
   emulation (idents `qrsh.master` / `qrsh.remote`). `src/sigpipe.rs` — the
   SIGCHLD death pipe.

@@ -4,7 +4,7 @@
 //! the master (on the calling VM) and the remote role (on the called
 //! VM).  Role dispatch: `-s` first means the remote probe form
 //! (`qrsh -s [-d]` with no trailing tokens — the session
-//! command rides the channel, spec section 3.3; the pinned probe
+//! command rides the channel, wire spec section 3.3; the pinned probe
 //! contract, spec section 4.4.1); anything else is the master CLI
 //! (`qrsh [-d] --exe <path>] <vm> <cmd...>`; the `--exe`
 //! artifact source is probe-only, spec section 4.3.2).
@@ -118,7 +118,7 @@ fn quote_unsafe(c: char) -> bool {
 
 /// Display quoting: bare when safe, otherwise single-quoted with
 /// each inner `'` escaped as `'"'"'`.  The argv tokens are whatever
-/// the caller typed (the command is raw bytes on the channel — §3.3;
+/// the caller typed (the command is raw bytes on the channel — wire spec §3.3;
 /// it never rides the argv) — display only, never load-bearing.
 fn quote_os(s: &std::ffi::OsStr) -> String {
     let ts = s.to_string_lossy();

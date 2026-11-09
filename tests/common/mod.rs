@@ -1,11 +1,11 @@
 //! Shared driver and observation helpers for the Rust test suites
 //! under tests/ (spec sections 5.5/5.3).
 //!
-//! Same wire codec as the crate itself (section 3.3/3.4/3.5), the
+//! Same wire codec as the crate itself (wire spec section 3.3/3.4/3.5), the
 //! same per-case margins, and the same observation
 //! conventions: raw /proc scans, wall-time journal windows, the
 //! ephemeral-tree filesystem snapshot.  The remote-role harness
-//! speaks the section 3.3 handshake on its own pipes and rides the
+//! speaks the wire spec section 3.3 handshake on its own pipes and rides the
 //! action schedule over the channel in one poll-bounded loop; the
 //! master-side harness runs the fake-proxy lane (tests/fake_proxy.rs)
 //! and waits on process chains.
@@ -551,7 +551,7 @@ pub fn uid() -> u32 {
 
 /// `path inode` line set under the ephemeral trees the helper may
 /// stage into (/run/user/$EUID first, then /tmp, /var/tmp -- spec
-/// section 3.2.2).
+/// wire spec section 3.2.2).
 pub fn fs_snapshot() -> HashSet<String> {
     let mut lines = HashSet::new();
     let uid_dir = format!("/run/user/{}", uid());
@@ -571,10 +571,11 @@ pub fn fs_snapshot() -> HashSet<String> {
 }
 
 // ------------------------------------------------------------------
-// the channel codec (section 3.5 frame shape, section 3.3 handshake)
+// the channel codec (wire spec section 3.5 frame shape, wire spec
+// section 3.3 handshake)
 // ------------------------------------------------------------------
 
-/// One `!HbIx` frame (section 3.5.1): stream u16 BE, active i8,
+/// One `!HbIx` frame (wire spec section 3.5.1): stream u16 BE, active i8,
 /// payload len u32 BE, one pad byte.
 pub fn frame(stream: u16, active: bool, payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
@@ -592,7 +593,7 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
-/// The framed spawn report at the front of `raw` (section 3.3: it
+/// The framed spawn report at the front of `raw` (wire spec section 3.3: it
 /// leaves after the exec reply, before any session frame): the
 /// lengthless clean report (code `21`) or the fault report (code
 /// `22` + u32-BE payload len + u16-BE code + msg).  Returns the
@@ -619,7 +620,7 @@ fn spawn_report_head(raw: &[u8]) -> Option<(u16, usize, usize)> {
 /// Strip the framed spawn report off the front of the lane (strict:
 /// a complete clean or fault report, per `spawn_report_head`), then
 /// demux the whole frame stream.  Any torn frame is a driver failure
-/// -- the accumulator contract (spec section 3.5.4) makes it
+/// -- the accumulator contract (wire spec section 3.5.4) makes it
 /// impossible unless the implementation regressed.
 pub fn split_confirmation(raw: &[u8]) -> Result<(u16, Vec<Frame>), String> {
     let (ret, _msg, end) = spawn_report_head(raw).ok_or_else(|| {
@@ -708,7 +709,7 @@ pub fn has_close(frames: &[Frame], n: u16) -> bool {
     frames.iter().any(|f| f.stream == n && !f.active)
 }
 
-/// The NUL-joined command block (section 3.3): each argument's raw
+/// The NUL-joined command block (wire spec section 3.3): each argument's raw
 /// bytes plus its terminating NUL.
 pub fn enc(cmd: &[&str]) -> Vec<u8> {
     let mut b = Vec::new();
@@ -721,7 +722,7 @@ pub fn enc(cmd: &[&str]) -> Vec<u8> {
 
 // ------------------------------------------------------------------
 // the remote-role channel harness (probe/payload_fidelity ports):
-// speak the section 3.3 handshake on raw pipes, then ride the action
+// speak the wire spec section 3.3 handshake on raw pipes, then ride the action
 // schedule over the channel
 // ------------------------------------------------------------------
 
@@ -748,7 +749,7 @@ pub struct DriveRes {
     /// `ExecRequest`: 20 = the command was accepted, 19 = refused);
     /// None if the channel EOF'd before it.
     pub exec_reply: Option<u8>,
-    /// The remote's stderr (one line per refusal, section 3.3).
+    /// The remote's stderr (one line per refusal, wire spec section 3.3).
     pub err: Vec<u8>,
 }
 
@@ -852,7 +853,7 @@ fn read_one_byte(fd: &OwnedFd, deadline: &Instant) -> Option<u8> {
     }
 }
 
-/// Speak the section 3.3 handshake against the remote role on our own
+/// Speak the wire spec section 3.3 handshake against the remote role on our own
 /// pipes, then ride `actions`.  The channel is drained continuously
 /// while actions are pending -- a real proxy never stops reading -- so
 /// pipe buffers never wedge the session; once the channel reads EOF
@@ -930,7 +931,7 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
         &deadline,
     )
     .ok_or("readiness: channel EOF before the byte")?;
-    const READINESS: u8 = 17; // the readiness frame code (spec 3.3 a)
+    const READINESS: u8 = 17; // the readiness frame code (wire spec §3.3 a)
     if readiness != READINESS {
         return Err(format!(
             "readiness: byte {readiness} (expected {READINESS})"

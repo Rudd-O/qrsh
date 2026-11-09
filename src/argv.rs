@@ -1,8 +1,9 @@
-//! argv.rs — the §3.3 command codec: how the session command rides the
-//! channel (raw bytes, NUL-joined, big-endian length-prefixed — the
-//! raw-bytes end-to-end contract: no re-encoding, no UTF-8 check).
+//! argv.rs — the wire spec §3.3 command codec: how the session
+//! command rides the channel (raw bytes, NUL-joined, big-endian
+//! length-prefixed — the raw-bytes end-to-end contract: no
+//! re-encoding, no UTF-8 check).
 //!
-//! Contract (spec section 5.1 `argv.rs` row, section 3.3):
+//! Contract (spec section 5.1 `argv.rs` row, wire spec section 3.3):
 //!   * **encode** (master side): `arg1\0arg2\0…\0argN\0` — every
 //!     argument's raw bytes plus its terminating NUL, so the block ends
 //!     in NUL by construction (`echo yes` ⇒ `echo\0yes\0`, 9 bytes);
@@ -63,7 +64,8 @@ mod tests {
 
     #[test]
     fn roundtrip_and_byte_count() {
-        // `echo yes` ⇒ `echo\0yes\0`, N = 9 — the section 3.3 example
+        // `echo yes` ⇒ `echo\0yes\0`, N = 9 — the wire spec
+        // section 3.3 example
         let cmd = block_of(&["echo", "yes"]);
         let block = encode(&cmd);
         assert_eq!(block, vec![b'e', b'c', b'h', b'o', 0, b'y', b'e', b's', 0,]);

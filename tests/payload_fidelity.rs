@@ -51,16 +51,17 @@ fn assert_refusal(name: &str, r: &common::DriveRes, want_reply: u8) {
         &r.raw[..r.raw.len().min(64)]
     );
     let err = String::from_utf8_lossy(&r.err);
+    // the one-line stderr report (wire spec §3.3):
     assert!(
         !err.trim().is_empty(),
-        "{name}: the refusal writes its one stderr line (section 3.3), got {err:?}"
+        "{name}: the refusal writes its one stderr line, got {err:?}"
     );
 }
 
 // j1' — UTF-8 fidelity: Latin-1 accented, CJK, emoji; the child
 // echoes $0 so the execve bytes are visible on the channel.  The
 // block is the raw NUL-join of the argv exactly as the master would
-// send it (section 3.3).
+// send it (wire spec section 3.3).
 #[test]
 fn j1_utf8_fidelity() {
     let corpus = "héllo — 世界 😀 café";
