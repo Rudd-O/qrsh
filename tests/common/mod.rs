@@ -105,14 +105,25 @@ fn thread_id() -> u32 {
     unsafe { libc::gettid() as u32 }
 }
 
+/// The run key: the pid+nonce string every artifact of this test
+/// run is named by — the lane dirs and the ledger file — so the
+/// ledger and its lanes can never name different runs.
+fn run_key() -> String {
+    format!("{}-{}", std::process::id(), lane_nonce())
+}
+
 /// The lane-copy ledger: one append per staging, before and after
-/// the copy.  A lane file exec'd with `Text file busy` (ETXTBSY)
+/// the copy, to the run's own file — `fakelanes-<run key>.log` in
+/// target/, keyed like the run's lane dirs, never a shared append
+/// across runs.  A lane file exec'd with `Text file busy` (ETXTBSY)
 /// means some process held it open for writing at the exec; this
 /// staging copy is the only writer, so the ledger's per-copy
 /// start/end rows are the evidence of — or against — a concurrent
 /// same-path copy (the ETXTBSY root-cause hunt, Nov 2026).
 fn lane_ledger(tag: &str, lane: &Path) {
-    let path = repo_root().join("target/lane-copies.log");
+    let path = repo_root()
+        .join("target")
+        .join(format!("fakelanes-{}.log", run_key()));
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         use std::io::Write;
         // format first, one write_all per line: this toolchain's
@@ -139,11 +150,9 @@ fn lane_ledger(tag: &str, lane: &Path) {
 /// never re-lands on a dead run's stale lane.
 pub fn fake_lane() -> PathBuf {
     let n = LANE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let lane = repo_root().join("target").join(format!(
-        "fakelanes-{}-{}-{n}",
-        std::process::id(),
-        lane_nonce()
-    ));
+    let lane = repo_root()
+        .join("target")
+        .join(format!("fakelanes-{}-{n}", run_key()));
     lane_ledger("copy-start", &lane);
     fs::create_dir_all(&lane).expect("create the fake lane");
     fs::copy(fake_proxy_bin(), lane.join("qrexec-client-vm")).expect("stage the fake proxy");
