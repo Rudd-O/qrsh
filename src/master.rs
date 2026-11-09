@@ -565,7 +565,7 @@ impl Protocol for Handshake {
         // Either way the proxy's status is the report.
         match Ready::try_read(self.proxy_out) {
             Ok(_) => {}
-            Err(frame::FrameReadError::EIO(e)) => {
+            Err(frame::FrameReadError::Eio(e)) => {
                 log::master_error(&format!(
                     "while receiving the readiness frame: {}",
                     procx::strerror(e)
@@ -622,7 +622,7 @@ impl Protocol for Handshake {
                 log::master_error("remote refused the command");
                 return Err(Outcome::Code(125));
             }
-            Err(frame::FrameReadError::EIO(e)) => {
+            Err(frame::FrameReadError::Eio(e)) => {
                 log::master_error(&format!(
                     "while receiving the exec reply: {}",
                     procx::strerror(e)
@@ -709,7 +709,7 @@ impl Protocol for AwaitSpawn {
                     Ok(frame::Either::Right(fault)) => {
                         return Err(settle_conf(fault.code, &fault.msg));
                     }
-                    Err(frame::FrameReadError::EIO(e)) => {
+                    Err(frame::FrameReadError::Eio(e)) => {
                         log::master_error(&format!(
                             "confirmation read failed: {}",
                             procx::strerror(e)
