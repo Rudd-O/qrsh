@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use common::{
-    binary, find_child_of, harvest, keystroke, kill_pid, now_wall, repo_root, s, start_master,
+    binary, find_child_of, harvest, keystroke, kill_pid, now_wall, s, start_master,
     wait_for_confirmation_done, wall_stamp, IDENT_REMOTE, SIZE_BUDGET,
 };
 

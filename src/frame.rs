@@ -66,7 +66,7 @@ pub fn parse_header(h: &[u8; PACKLEN]) -> (u16, bool, u32) {
 /// message).  It is OFF the live wire now — the live spawn report is
 /// the framed `SpawnConfirmation`/`SpawnFault` pair — it survives as
 /// the dead boot script's fault residue: the §3.2.3 fail classes
-/// "land on this lane as confirmation 126 + msg" before the handshake
+/// "land on this channel as confirmation 126 + msg" before the handshake
 /// begins, and the bootstrap-delivery scrape judges them with this.
 pub fn parse_confirmation(acc: &[u8]) -> Option<(u16, &[u8])> {
     if acc.len() < 6 {
@@ -171,8 +171,8 @@ pub fn send_frame(fd: RawFd, stream: u16, active: bool, payload: &[u8]) -> Resul
 fn read_expected_frame_code(fd: RawFd, expected: ControlFrameCode) -> Result<(), FrameReadError> {
     let mut cmd_code = [0u8; 1];
     match procx::read_some(fd, &mut cmd_code) {
-        Err(e) => return Err(FrameReadError::EIO(e)),
-        Ok(0) => return Err(FrameReadError::EOFBeforeCommandCode),
+        Err(e) => Err(FrameReadError::EIO(e)),
+        Ok(0) => Err(FrameReadError::IncompleteHeaderRead { read: 0 }),
         Ok(_) => {
             match cmd_code[0].try_into() {
                 Err(_) => return Err(FrameReadError::UnknownFrameCode { got: cmd_code[0] }),
@@ -192,13 +192,28 @@ fn read_expected_frame_code(fd: RawFd, expected: ControlFrameCode) -> Result<(),
     }
 }
 
+// --- the control-frame length field -----------------------------------
+
+/// Both payload caps are far below the 24-bit max (`0xFFFFFF`), so a
+/// legal length never overflows the field.
+fn len_field_encode(v: u32) -> [u8; 3] {
+    [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+}
+
+fn len_field_decode(b: [u8; 3]) -> usize {
+    (((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32) as usize
+}
+
 fn read_frame_size(fd: RawFd) -> Result<usize, FrameReadError> {
-    let mut block_len = [0u8; 4];
+    let mut block_len = [0u8; 3];
     let mut got = 0usize;
     while got < block_len.len() {
         match procx::read_some(fd, &mut block_len[got..]) {
             Ok(0) => {
-                return Err(FrameReadError::IncompleteSizeRead { read: 0 });
+                // one header byte (the code) left the channel before this read
+                return Err(FrameReadError::IncompleteHeaderRead {
+                    read: 1 + got as u32,
+                });
             }
             Ok(m) => got += m,
             Err(e) => {
@@ -207,7 +222,7 @@ fn read_frame_size(fd: RawFd) -> Result<usize, FrameReadError> {
         }
     }
 
-    Ok(u32::from_be_bytes(block_len) as usize)
+    Ok(len_field_decode(block_len))
 }
 
 fn read_frame_data(fd: RawFd, n: usize) -> Result<Vec<u8>, FrameReadError> {
@@ -232,26 +247,25 @@ fn read_frame_data(fd: RawFd, n: usize) -> Result<Vec<u8>, FrameReadError> {
 
 #[derive(Debug)]
 pub(crate) enum FrameReadError {
+    /// The channel returned an OS error while the frame was in flight.
     EIO(i32),
-    EOFBeforeCommandCode,
-    /// The lane carried a control frame other than the position's
+    /// The channel carried a control frame other than the position's
     /// expected one — reported before the read consumed anything
     /// past the code byte.
-    UnexpectedFrame {
-        expected: u8,
-        got: u8,
-    },
-    UnknownFrameCode {
-        got: u8,
-    },
-    IncompleteSizeRead {
-        read: u32,
-    },
-    IncompletePayloadRead {
-        read: usize,
-        wanted: usize,
-    },
+    UnexpectedFrame { expected: u8, got: u8 },
+    /// The channel carried a control frame that no read site is waiting for.
+    UnknownFrameCode { got: u8 },
+    /// The channel closed before the header finished arriving; `read`
+    /// is the number of header bytes received when the read stopped.
+    IncompleteHeaderRead { read: u32 },
+    /// The channel closed before the payload finished arriving; `read`
+    /// is the number of payload bytes received of the `wanted`.
+    IncompletePayloadRead { read: usize, wanted: usize },
+    /// The frame's payload is not a valid representation of the
+    /// frame's content; the message names the frame and the failure.
     FrameDecodeError(String),
+    /// The frame's length violated a protocol expectation; the
+    /// message names the frame and the violation.
     FrameExpectationViolated(String),
 }
 
@@ -259,7 +273,11 @@ impl fmt::Display for FrameReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EIO(e) => write!(f, "I/O error {}", e),
-            Self::EOFBeforeCommandCode => write!(f, "EOF before command code was read"),
+            Self::IncompleteHeaderRead { read } => write!(
+                f,
+                "only read {} bytes instead of 4 for the control frame header",
+                read
+            ),
             Self::UnexpectedFrame { expected, got } => {
                 write!(
                     f,
@@ -270,11 +288,6 @@ impl fmt::Display for FrameReadError {
             Self::UnknownFrameCode { got } => {
                 write!(f, "unknown control frame code {}", got)
             }
-            Self::IncompleteSizeRead { read } => write!(
-                f,
-                "only read {} bytes instead of 4 for the control frame size",
-                read
-            ),
             Self::IncompletePayloadRead { read, wanted } => write!(
                 f,
                 "only read {} bytes of {} for the control frame payload",
@@ -339,8 +352,8 @@ pub(crate) enum Either<A, B> {
 /// and returned, `Left` for the first-named candidate, `Right` for
 /// the second.  A byte that is neither, an EOF before the code, or a
 /// read fault fails the read.  Today's uses are the exec reply (the
-/// lengthless `ExecAck`/`ExecNAK`) and the spawn report (the
-/// lengthless `SpawnConfirmation` or the payload `SpawnFault`); the
+/// no-payload `ExecAck`/`ExecNAK`) and the spawn report (the
+/// no-payload `SpawnConfirmation` or the payload `SpawnFault`); the
 /// same shape serves any mix, since each candidate's own `decode`
 /// consumes exactly what it promises.
 pub(crate) fn read_either<A, B>(fd: RawFd) -> Result<Either<A, B>, FrameReadError>
@@ -353,7 +366,7 @@ where
     let mut code = [0u8; 1];
     match procx::read_some(fd, &mut code) {
         Err(e) => Err(FrameReadError::EIO(e)),
-        Ok(0) => Err(FrameReadError::EOFBeforeCommandCode),
+        Ok(0) => Err(FrameReadError::IncompleteHeaderRead { read: 0 }),
         Ok(_) => {
             if code[0] == left {
                 A::decode(fd).map(Either::Left)
@@ -409,20 +422,21 @@ impl TryFrom<u8> for ControlFrameCode {
     }
 }
 
-/// Implement both halves of a payload-less `ControlFrame` from the
-/// frame's name: `From` — the wire bytes are just the code byte — and
-/// `ControlFrame`, whose `code()` is the same-named `ControlFrameCode`
-/// variant and whose `decode` reads nothing.  The frame's name is
-/// therefore its wire code's variant name; unit structs only — `Self`
-/// in `decode`'s `Ok` is a value only for unit structs, so a frame
-/// with a payload fails to compile.
-macro_rules! lengthless_control_frame {
+/// Implement both halves of a no-payload `ControlFrame` from the
+/// frame's name: `From` — the wire bytes are the code byte plus a
+/// zeroed length — and `ControlFrame`, whose `code()` is the
+/// same-named `ControlFrameCode` variant and whose `decode` verifies
+/// the length is zero.  The frame's name is therefore its wire
+/// code's variant name; unit structs only — `Self` in `decode`'s
+/// `Ok` is a value only for unit structs, so a frame with a payload
+/// fails to compile.
+macro_rules! no_payload_control_frame {
     ($name:ident) => {
         pub(crate) struct $name;
 
         impl From<$name> for Vec<u8> {
             fn from(_c: $name) -> Vec<u8> {
-                vec![ControlFrameCode::$name.into()]
+                vec![ControlFrameCode::$name.into(), 0, 0, 0]
             }
         }
 
@@ -431,18 +445,26 @@ macro_rules! lengthless_control_frame {
                 ControlFrameCode::$name
             }
 
-            fn decode(_fd: RawFd) -> Result<Self, FrameReadError> {
+            fn decode(fd: RawFd) -> Result<Self, FrameReadError> {
+                let ln = read_frame_size(fd)?;
+                if ln != 0 {
+                    return Err(FrameReadError::FrameExpectationViolated(format!(
+                        "{} carries a {}-byte length (expected 0)",
+                        stringify!($name),
+                        ln
+                    )));
+                }
                 Ok(Self)
             }
         }
     };
 }
 
-lengthless_control_frame!(Ready);
+no_payload_control_frame!(Ready);
 
-lengthless_control_frame!(ExecNAK);
+no_payload_control_frame!(ExecNAK);
 
-lengthless_control_frame!(ExecAck);
+no_payload_control_frame!(ExecAck);
 
 // The ExecRequest control frame.
 pub(crate) struct ExecRequest(pub(crate) Vec<OsString>);
@@ -451,7 +473,7 @@ impl From<ExecRequest> for Vec<u8> {
     fn from(c: ExecRequest) -> Vec<u8> {
         let code: u8 = ControlFrameCode::ExecRequest.into();
         let payload = argv::encode(&c.0);
-        let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+        let length = len_field_encode(payload.len() as u32);
         [vec![code], length.to_vec(), payload].concat()
     }
 }
@@ -485,11 +507,11 @@ impl ControlFrame for ExecRequest {
 /// the message): 1 KiB.  The live messages are
 /// `quoted_ellipsized`-bounded (80 display characters) plus a fixed
 /// prefix, so even the multi-byte UTF-8 stretch of the ellipsized
-/// window fits with room to spare; a longer payload is lane
+/// window fits with room to spare; a longer payload is channel
 /// garbage.  The gate fires at the length, before a payload byte is
 /// allocated — the command block's 4 MiB cap does not apply here, a
 /// spawn report is not a command block.  The clean report
-/// (`SpawnConfirmation`) is lengthless — nothing to cap.
+/// (`SpawnConfirmation`) is no-payload — nothing to cap.
 pub(crate) const MAX_SPAWN_FAULT: usize = 1024;
 
 /// The §3.3 command block length cap, in bytes: `N <=
@@ -501,11 +523,11 @@ pub(crate) const MAX_CMD_BLOCK: usize = 0x400_000; // 4 MiB
 // outcome to the master; the framed successor of the §3.4
 // confirmation on the live path (section 3.3: it leaves after the
 // exec reply, before any session frame).  Two frames, read as a
-// one-of-two by `read_either`: the lengthless `SpawnConfirmation`
+// one-of-two by `read_either`: the no-payload `SpawnConfirmation`
 // (clean — `exec` succeeded, the session starts) and the
 // `SpawnFault` — payload `!H code` (the fault code the master
 // settles on) + the message bytes, capped at `MAX_SPAWN_FAULT`.
-lengthless_control_frame!(SpawnConfirmation);
+no_payload_control_frame!(SpawnConfirmation);
 
 pub(crate) struct SpawnFault {
     pub(crate) code: u16,
@@ -518,7 +540,7 @@ impl From<SpawnFault> for Vec<u8> {
         let mut payload = Vec::with_capacity(2 + f.msg.len());
         payload.extend_from_slice(&f.code.to_be_bytes());
         payload.extend_from_slice(&f.msg);
-        let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+        let length = len_field_encode(payload.len() as u32);
         [vec![code], length.to_vec(), payload].concat()
     }
 }
@@ -549,5 +571,77 @@ impl ControlFrame for SpawnFault {
             code: u16::from_be_bytes([data[0], data[1]]),
             msg: data[2..].to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_no_payload_laying<T: ControlFrame + Into<Vec<u8>>>(frame: T, code: u8) {
+        let bytes = frame.into();
+        assert_eq!(bytes, vec![code, 0, 0, 0]);
+    }
+
+    #[test]
+    fn no_payload_frames_lay_a_zeroed_header() {
+        assert_no_payload_laying(Ready, 17);
+        assert_no_payload_laying(ExecNAK, 19);
+        assert_no_payload_laying(ExecAck, 20);
+        assert_no_payload_laying(SpawnConfirmation, 21);
+    }
+
+    #[test]
+    fn payload_frames_lay_a_three_byte_length() {
+        // the §3.3 example: `echo yes` -> `echo\0yes\0`, N = 9
+        let req = ExecRequest(vec![OsString::from("echo"), OsString::from("yes")]);
+        let bytes: Vec<u8> = req.into();
+        assert_eq!(&bytes[..4], [18, 0, 0, 9]);
+        assert_eq!(&bytes[4..], b"echo\0yes\0");
+
+        let fault = SpawnFault {
+            code: 127,
+            msg: vec![b'a', b'b', b'c'],
+        };
+        let bytes: Vec<u8> = fault.into();
+        assert_eq!(&bytes[..4], [22, 0, 0, 5]);
+        assert_eq!(&bytes[4..6], [0, 127]);
+        assert_eq!(&bytes[6..], b"abc");
+    }
+
+    // The `PipeReader` is returned alongside its `RawFd` so the read
+    // end stays open for the test's lifetime (the fd is borrowed
+    // from it).
+    fn pipe_rd_wr() -> (RawFd, std::io::PipeReader, std::io::PipeWriter) {
+        use std::io::pipe;
+        use std::os::unix::io::AsRawFd;
+        let (rd, wr) = pipe().expect("pipe");
+        (rd.as_raw_fd(), rd, wr)
+    }
+
+    #[test]
+    fn no_payload_decode_accepts_a_zero_length() {
+        use std::io::Write;
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        wr.write_all(&[17, 0, 0, 0]).unwrap();
+        assert!(Ready::try_read(rd).is_ok());
+
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        wr.write_all(&[21, 0, 0, 0]).unwrap();
+        assert!(SpawnConfirmation::try_read(rd).is_ok());
+    }
+
+    #[test]
+    fn no_payload_decode_refuses_a_nonzero_length() {
+        use std::io::Write;
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        wr.write_all(&[20, 1, 0, 0]).unwrap();
+        match ExecAck::try_read(rd) {
+            Err(FrameReadError::FrameExpectationViolated(why)) => {
+                assert!(why.contains("expected 0"), "got: {why}");
+            }
+            Err(other) => panic!("expected FrameExpectationViolated, got: {other:?}"),
+            Ok(_) => panic!("a non-zero length must be refused"),
+        }
     }
 }

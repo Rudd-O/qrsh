@@ -498,8 +498,8 @@ pub fn close_all_but_stdio(keep: RawFd) {
     // of the listing, so a sweep that closes fds while still HOLDING
     // the listing's `Dir` would close the directory under it — the
     // `Dir` drop then hits EBADF and panics in the fork child, which
-    // dies at `close_fds` with no report byte (the gate reads it as
-    // "child died before exec").  The raw `opendir/readdir/closedir`
+    // dies at `close_fds` with no report byte (settle_boot reads it
+    // as "child died before exec").  The raw `opendir/readdir/closedir`
     // shape below lists FIRST (numeric names collected into a vec),
     // closes the directory, and only then closes the collected fds —
     // nothing live is held across the sweep.
