@@ -87,10 +87,15 @@ fn frames_of(r: &common::DriveRes, ctx: &str) -> (u16, Vec<Frame>) {
 /// fraction of a second it had left.  A group member (t3's
 /// grand-child) is stopped as a process.
 fn tidy_reported_pid(frames: &[Frame], settled_cmdline: &[u8], spawned_cmdline: &[u8], ctx: &str) {
-    let pid: u32 = streamed(&frames, 1)
+    let s1 = streamed(&frames, 1);
+    let pid: u32 = s1
         .split(|&b| b == b'\n')
         .find_map(|line| std::str::from_utf8(line).ok().and_then(|l| l.parse().ok()))
-        .unwrap_or_else(|| panic!("{ctx}: the case never reported its survivor's pid on stream 1"));
+        .unwrap_or_else(|| panic!(
+            "{ctx}: the case never reported its survivor's pid on stream 1 \
+             (stream 1 = {:?})",
+            String::from_utf8_lossy(&s1[..s1.len().min(200)])
+        ));
     let ours = |cl: &[u8]| cl == settled_cmdline || cl == spawned_cmdline;
     for tick in 0..5 {
         if tick > 0 {
@@ -429,7 +434,7 @@ fn p10_channel_loss_spin() {
     reply_ok(&r, "p10");
     // frames are not asserted: the raw capture can be truncated
     // mid-frame at the abort, so only the spawn report's code (first
-    // byte — the clean report is lengthless) and the end path are
+    // byte — the clean report is no-payload) and the end path are
     // checked.
     let report = if r.raw.len() >= 1 {
         r.raw[0]

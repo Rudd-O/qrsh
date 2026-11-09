@@ -23,7 +23,7 @@ remote role at the helper's final `exec`. Numbered arrows are wire
 traffic; the notes beside the lifelines are each end's own work.
 Steps 1–2 are unframed boot bytes; steps 3–6 are the control frames —
 one raw code byte each, except `ExecRequest` and `SpawnFault`, which
-carry a `u32` BE length before their payload; only from step 7 on does
+carry a 3-byte BE length before their payload; only from step 7 on does
 the channel carry the 8-byte-header multiplex frames of §3.5.
 
 ```
@@ -45,9 +45,9 @@ the channel carry the 8-byte-header multiplex frames of §3.5.
                                       (the remote role begins)
   │                                                           │
   │═════════════════command handshake (§3.3)══════════════════│
-  │◄─3  Ready — code 17 (lengthless, one byte)────────────────│
+  │◄─3  Ready — code 17 (no-payload, 4 bytes)─────────────────│
   │                                                           │
-  │──4  ExecRequest — code 18, u32-BE N, NUL-joined argv─────►│
+  │──4  ExecRequest — code 18, 3-byte-BE N, NUL-joined argv──►│
                             valid: N ≤ 4 MiB, block ends in NUL
   │                                                           │
   │◄─5  ExecAck — code 20 / ExecNAK — code 19─────────────────│
@@ -58,7 +58,7 @@ the channel carry the 8-byte-header multiplex frames of §3.5.
           child: setsid, session pipes → 0/1/2, execvp <cmd...>
               parent: the err-lane phase — EOF ⇒ exec succeeded
   │◄─6  SpawnConfirmation (21) or SpawnFault (22) + payload───│
-          fault payload: u32-BE len, u16-BE code + msg (≤ 1 KiB)
+          fault payload: 3-byte-BE len, u16-BE code + msg (≤ 1 KiB)
   │                                                           │
   │═════════════session: multiplex frames (§3.5)══════════════│
   │──7  data frame: stream 0, active (keystrokes)────────────►│
@@ -112,13 +112,13 @@ Step by step:
    /proc/self/fd/3 -s [-d]` — the remote role begins, fileless:
    `/proc/<pid>/exe` reads the unlinked inode and no path can reach
    the session binary (§3.2.1, §3.2.2).
-3. **Ready.** The remote writes the lengthless `Ready` frame — one
-   byte, code `17` — before any command byte moves: it proves itself
-   on the lane. The master reads it; a lane fault at this position
+3. **Ready.** The remote writes the no-payload `Ready` frame — a
+   4-byte header (code `17` + a zeroed length) — before any command
+   byte moves: it proves itself on the lane. The master reads it; a lane fault at this position
    settles by the proxy-death report (main spec §4.3.4 item 3)
    (§3.3 steps a/b).
 4. **ExecRequest.** The master writes the `ExecRequest` frame in one
-   write — `5 + N` bytes: code `18`, a `u32` big-endian block length
+   write — `4 + N` bytes: code `18`, a 3-byte big-endian block length
    `N`, then the NUL-joined argv block, `arg1\0arg2\0…\0argN\0`
    (every argument's raw bytes plus its terminating NUL, so the block
    ends in NUL by construction; raw bytes end to end, no UTF-8 check)
@@ -128,7 +128,7 @@ Step by step:
    **before any payload byte is transferred**), then the byte model
    (the block must end in NUL; `N = 0` has no final byte and fails) —
    and answers with the exec reply, read as a one-of-two: the
-   lengthless `ExecAck` (code `20`) on acceptance, the lengthless
+   no-payload `ExecAck` (code `20`) on acceptance, the no-payload
    `ExecNAK` (code `19`) on refusal. A refusal is one class: the NAK
    on the channel, one line to the caller's stderr, exit **125**, and
    **no spawn report is ever sent** (§3.3 steps d/e).
@@ -140,8 +140,8 @@ Step by step:
    The parent's err-lane phase resolves the outcome (finite
    alphabet, one read settles it), and the parent — the role's sole
    report writer — sends the spawn report, after the exec reply and
-   before any session frame: the lengthless `SpawnConfirmation`
-   (code `21`) on clean, or the `SpawnFault` (code `22`, a `u32` BE
+   before any session frame: the no-payload `SpawnConfirmation`
+   (code `21`) on clean, or the `SpawnFault` (code `22`, a 3-byte BE
    payload length, then the payload: a `u16` BE report code + the
    message; the payload capped at `MAX_SPAWN_FAULT`, 1 KiB, checked
    at the length before any payload byte is allocated). The master
@@ -355,13 +355,13 @@ by construction (`echo yes` → `echo\0yes\0`, `N = 9`). Adjacent NULs
 
 | Step | Wire | Action |
 |---|---|---|
-| a | remote → 1 B | the lengthless `Ready` frame (code `17`) — the remote announces it is on the lane before any command byte moves. |
-| b | master reads 1 B | `17` ⇒ continue; a read fault settles by the proxy-death report (§4.3.4 item 3) — a genuine EIO keeps its own line (code 1). |
-| c | master → `5 + N` B | the `ExecRequest` frame, in one write: code `18`, `u32` big-endian `N` (the byte length of the argv block), then exactly the `N` block bytes. A failed write settles by the proxy-death report (§4.3.4 item 3). |
-| d | remote → 1 B | the remote reads the frame and judges it, in order — the length check first (`N > 4 MiB`, `MAX_CMD_BLOCK`, is refused **before any payload byte is transferred**), then the byte model — and answers with the exec reply: the lengthless `ExecAck` (code `20`) on acceptance, the lengthless `ExecNAK` (code `19`) on refusal and **exit 125** (the refusal class below). |
-| e | master reads 1 B | `20` ⇒ the confirmation phase (§4.3.5); `19` ⇒ the handler line `remote refused the command`, **exit 125**; a read fault settles as in step b. |
+| a | remote → 4 B | the no-payload `Ready` frame (code `17`, zero length) — the remote announces it is on the lane before any command byte moves. |
+| b | master reads 4 B | `17` ⇒ continue; a read fault settles by the proxy-death report (§4.3.4 item 3) — a genuine EIO keeps its own line (code 1). |
+| c | master → `4 + N` B | the `ExecRequest` frame, in one write: code `18`, a 3-byte big-endian `N` (the byte length of the argv block), then exactly the `N` block bytes. A failed write settles by the proxy-death report (§4.3.4 item 3). |
+| d | remote → 4 B | the remote reads the frame and judges it, in order — the length check first (`N > 4 MiB`, `MAX_CMD_BLOCK`, is refused **before any payload byte is transferred**), then the byte model — and answers with the exec reply: the no-payload `ExecAck` (code `20`, zero length) on acceptance, the no-payload `ExecNAK` (code `19`, zero length) on refusal and **exit 125** (the refusal class below). |
+| e | master reads 4 B | `20` ⇒ the confirmation phase (§4.3.5); `19` ⇒ the handler line `remote refused the command`, **exit 125**; a read fault settles as in step b. |
 
-The refusals are **one class**: the lengthless `ExecNAK` reply on the
+The refusals are **one class**: the no-payload `ExecNAK` reply on the
 channel, one line to the caller's stderr (outside the frame lane), and
 exit 125 — no spawn report is ever sent. The master's read of that NAK
 is the handler line `remote refused the command` and exit 125 — the
@@ -372,7 +372,7 @@ The class covers every `ExecRequest` read fault:
 
 * the block length `N > 4 MiB` (`MAX_CMD_BLOCK`) — the cap, at the
   frame's length check, before any payload byte is transferred;
-* EOF before the frame is complete — the `u32` length or the promised
+* EOF before the frame is complete — the 3-byte length or the promised
   `N` bytes (including `N = 0`);
 * the block is **not NUL-terminated**: its final byte is not `0x00` —
   including `N = 0`, which has no final byte at all;
@@ -398,16 +398,16 @@ role — reports the spawn outcome on the channel, after the exec reply
 and before any session frame, as one of two control frames read as a
 one-of-two:
 
-* the lengthless `SpawnConfirmation` (code `21`) — one byte on the wire,
-  no message;
-* the `SpawnFault` (code `22`) — the code byte, a `u32` big-endian
+* the no-payload `SpawnConfirmation` (code `21`) — a 4-byte header
+  (the code + a zeroed length), no message;
+* the `SpawnFault` (code `22`) — the code byte, a 3-byte big-endian
   payload length, then the payload: a `u16` big-endian report code
-  followed by the message (`7 + len(msg)` bytes on the wire).
+  followed by the message (`6 + len(msg)` bytes on the wire).
 
 The report is a full-or-error unit — one writer, written completely,
 never partial. Report codes:
 
-* `0` (the lengthless `SpawnConfirmation`) — **clean**: `exec` succeeded,
+* `0` (the no-payload `SpawnConfirmation`) — **clean**: `exec` succeeded,
   the child is the user command; the session starts.
 * `127` — the child's classified "cannot execute" byte
   (`ENOENT`/`EACCES`/`ENOEXEC`; message `cannot execute <cmd>: no such

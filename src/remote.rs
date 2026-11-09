@@ -13,21 +13,20 @@
 //! order child stdout → child stderr → death → channel (section 4.4.6,
 //! the §2.3 D3 wake order).  The child's boot is the section 4.4.3
 //! spawn: one fork, child-first, parent-only-confirmed through
-//! the err lane (its `CLOEXEC` write end makes a clean `exec` end with
+//! the stderr (its `CLOEXEC` write end makes a clean `exec` end with
 //! `EOF` on the read end; a failure leaves one classified byte).  The
 //! parent is the sole writer of the confirmation for the whole role.
 //!
 //! Refusals before spawn (section 4.4.2): the command handshake's
-//! one refusal class (wire spec §3.3) — a command block length over the
-//! 4 MiB cap, an EOF before the command block or the promised bytes
-//! completes (including `N = 0`), a block without its terminating
-//! NUL — ⇒ the
-//! lengthless `ExecNAK` frame on the channel,
-//! one line to the caller's stderr, `exit(125)`, no spawn report,
-//! ever; the master side reads that NAK (or, at the same point,
+//! one refusal class (wire spec §3.3) — a command block length over
+//! the 4 MiB cap, an EOF before the command block or the promised
+//! bytes completes (including `N = 0`), a block without its
+//! terminating NUL — ⇒ the `ExecNAK` frame on the channel, one line
+//! to the caller's stderr, `exit(125)`, no spawn report, ever; the
+//! master side reads that NAK (or, at the same point,
 //! just channel EOF) and settles the same 125 — one user-visible
 //! outcome.  The stderr line lands on the caller's terminal, outside
-//! the frame lane (no-trace-clean, section 1.3 goal 4).  The command
+//! the channel (no-trace-clean, section 1.3 goal 4).  The command
 //! itself is raw bytes end to
 //! end: no UTF-8 check, no re-encoding — the kernel's `MAX_ARG_STRLEN`
 //! at `execve()` time is the only per-argument limit (wire spec §3.3: kernel
@@ -80,6 +79,7 @@ pub fn parse_args(args: &[OsString]) -> Result<bool, &'static str> {
 ///  the wire spec §3.3 handshake           the child boot
 /// ```
 ///
+/// Implements the remote side of qrsh.
 /// Parse the pinned `-s [-d]` face, take the command
 /// off the channel in the wire spec §3.3 handshake (the "refuse" classes live
 /// there), boot the child (section 4.4.3), send the one clean
@@ -131,9 +131,8 @@ impl<'a> Protocol for Start<'a> {
     }
 }
 
-/// State 1: the parsed face.  Work: the unconditional start line
-/// (section 4.4.1 — placed before the command decode so a refused
-/// handshake still shows it in the journal).
+/// State 1: the parsed face — the start line (section 4.4.1) is
+/// next.
 struct Parsed {
     /// `-d` — this run's debug switch.
     debug: bool,
@@ -156,18 +155,11 @@ impl Protocol for Parsed {
     }
 }
 
-/// State 2: the wire spec §3.3 command handshake (section 4.4.2) — the command
-/// received off the channel, start to final ack: the `Ready` frame
-/// write, the `ExecRequest` frame read, the exec reply — a lengthless
-/// `ExecAck` (accepted) or `ExecNAK` (refused).  The handshake runs
-/// BEFORE the death pipe exists and before the child is born; the
-/// channel is plain stdio (`0` in, `1` out) — the same lane the
-/// frames will use — so no channel member rides the state.
-///
-/// One refusal class (section 4.4.2, wire spec section 3.3): each refusal
-/// answers the `ExecNAK` frame on the channel, one line to the
-/// caller's stderr, and settles 125 through the caller — no
-/// confirmation is ever sent.
+/// State 2: the start line is out — the wire spec §3.3 command
+/// handshake (section 4.4.2) is next; it runs before the death pipe
+/// exists and before the child is born, on plain stdio (`0` in,
+/// `1` out).  `Spawn` follows only the accepted handshake; the one
+/// refusal class settles 125, no confirmation ever sent.
 struct Handshake {
     /// `-d` — this run's debug switch.
     debug: bool,
@@ -181,11 +173,11 @@ impl Protocol for Handshake {
         // to final ack — the only boot-phase conversation this role
         // speaks; it runs BEFORE the death pipe exists and before the
         // child is born (section 4.4.2): the `Ready` frame write (the
-        // remote proves it is on the lane before any command byte
+        // remote proves it is on the channel before any command byte
         // moves), the `ExecRequest` frame read, then the exec reply —
-        // a lengthless `ExecAck` (accepted) or `ExecNAK` (refused).
-        // The channel is plain stdio here (`0` in, `1` out) — the same
-        // lane the frames will use; every handshake frame rides the
+        // an `ExecAck` (accepted) or `ExecNAK` (refused).  The
+        // channel is plain stdio here (`0` in, `1` out) — the same
+        // channel the frames will use; every handshake frame rides the
         // not-yet-session stream.
 
         // step a: the readiness frame — the remote proves liveness
@@ -201,9 +193,9 @@ impl Protocol for Handshake {
         // One refusal class (section 4.4.2, wire spec section 3.3):
         // a command block length over the 4 MiB cap, an EOF before the
         // promised bytes completes (including `N = 0`), a block without
-        // its terminating NUL.  Each sends the lengthless `ExecNAK`
-        // frame, one line to stderr (the caller's call), and exits 125
-        // through the caller — no spawn report is ever sent.
+        // its terminating NUL.  Each sends the `ExecNAK` frame, one
+        // line to stderr (the caller's call), and exits 125 through
+        // the caller — no spawn report is ever sent.
         let cmd = match ExecRequest::try_read(0) {
             Err(e) => {
                 refusal_report(&format!("master command rejected: {e}"));
@@ -235,15 +227,10 @@ fn refusal_report(line: &str) {
     log::remote_error(line);
 }
 
-/// State 3: the child boot and the spawn confirmation (section
-/// 4.4.3 / section 4.4.4 / section 4.4.5) — the received command,
-/// booted: the death pipe wired before the fork, the fork itself,
-/// the err-lane phase, and the spawn report — the lengthless
-/// `SpawnConfirmation` on the spawn rows, the fault-coded
-/// `SpawnFault` on the failure rows (section 4.5 invariant 2: the
-/// parent is the sole writer of the confirmation for the whole
-/// role).  The channel is plain stdio (`0` in, `1` out) — the same
-/// lane the frames will use — so no channel member rides the state.
+/// State 3: the command was accepted — the child boot (section
+/// 4.4.3) is next, still on plain stdio (`0` in, `1` out) with no
+/// death pipe and no child yet; `Session` follows the spawn report
+/// (sections 4.4.4 / 4.4.5).
 struct Spawn {
     /// The decoded command block — the `ExecRequest` payload the
     /// handshake received (wire spec section 3.3).
@@ -262,8 +249,8 @@ impl Protocol for Spawn {
 
         // the parent is the only confirmation writer (section 4.5
         // invariant 2): the spawn report leaves here, at the fork
-        // decision — the lengthless SpawnConfirmation on the spawn
-        // rows, the fault-coded SpawnFault on the failure rows (the
+        // decision — the SpawnConfirmation on the spawn rows, the
+        // fault-coded SpawnFault on the failure rows (the
         // code rides the frame, the process exit is carried
         // separately: exit 0 on the exec rows — the frame carries
         // the code; every pre-fork boot failure — pipe, wiring,
@@ -312,11 +299,9 @@ impl Protocol for Spawn {
     }
 }
 
-/// State 4 (terminal): the spawned child and its session pipes — the
-/// section 2.4 fd inventory made concrete.  Work: the pinned-order
-/// start line (the clean confirmation already left in the spawn
-/// step, section 4.4.5) and the single loop (section 4.4.6) — every
-/// remote terminal status settles here, at the single status point.
+/// State 4 (terminal): the child is booted and the clean spawn
+/// report sent — the session (section 4.4.6); every remote terminal
+/// status settles here, at the single status point.
 struct Session {
     /// The child's pid — the remote's only direct child.
     pid: libc::pid_t,
@@ -464,16 +449,14 @@ impl Session {
                                 }
                                 continue;
                             }
-                            if f.stream == 0 {
-                                if stdin_open {
-                                    // P9: keyboard → child stdin, under
-                                    // the EPIPE demotion contract (close +
-                                    // drop, continue — never fatal)
-                                    if procx::write_all(self.stdin_w, f.body).is_err() {
-                                        log::remote_debug("child stdin dead");
-                                        procx::close(self.stdin_w);
-                                        stdin_open = false;
-                                    }
+                            if f.stream == 0 && stdin_open {
+                                // P9: keyboard → child stdin, under
+                                // the EPIPE demotion contract (close +
+                                // drop, continue — never fatal)
+                                if procx::write_all(self.stdin_w, f.body).is_err() {
+                                    log::remote_debug("child stdin dead");
+                                    procx::close(self.stdin_w);
+                                    stdin_open = false;
                                 }
                                 // a stream-0 frame with the sink dropped is
                                 // discarded, never an error
@@ -484,13 +467,13 @@ impl Session {
                             // crosses the channel any more
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         // a channel read anomaly (EINTR is re-read inside
                         // `read_some`): log and re-wake — this branch is
                         // last, so the session-liveness flag has nothing
                         // left to guard; the real exits are the P5 death
                         // wake and the channel EOF above
-                        log::remote_error("channel read failed");
+                        log::remote_error(&format!("channel read failed: {}", e));
                     }
                 }
             }
@@ -578,7 +561,7 @@ fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
     };
 
     match procx::fork() {
-        Ok(procx::Spawn::InChild) => child_side(cmd, err_w, ks_r, co_w, ce_w),
+        Ok(procx::Spawn::InChild) => child_exec(cmd, err_w, ks_r, co_w, ce_w),
         Ok(procx::Spawn::InParent(pid)) => {
             // close the child-side ends; the parent keeps the
             // write-end of the child's stdin and the read-ends of
@@ -598,7 +581,7 @@ fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
             // an instant `exec` failure must not make anything wait
             // on a quiet pipe forever
             let _ = procx::waitpid_nb(pid);
-            gate(nice, chld_rd, err_r, pid, ks_w, co_r, ce_r)
+            settle_boot(nice, chld_rd, err_r, pid, ks_w, co_r, ce_r)
         }
         Err(e) => Boot::Failed {
             code: 126,
@@ -608,28 +591,28 @@ fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
     }
 }
 
-/// The fork child (section 4.4.3 child branch): own session, the
-/// three pipes into `0/1/2`, the `close_fds=True` sweep, `execvp` —
-/// and, on `exec` failure, the classified byte on the err lane.
-/// This branch never returns to the loop: every tail ends in `_exit`.
-fn child_side(cmd: &[OsString], err_w: RawFd, ks_r: RawFd, co_w: RawFd, ce_w: RawFd) -> ! {
+/// The child's half of the spawn (section 4.4.3): make the user
+/// command run — `setsid`, the session pipes onto `0/1/2`, the
+/// inherited-fd sweep, `execvp` — or report on the err lane why it
+/// cannot.  The branch never returns: every tail ends in `_exit`.
+fn child_exec(cmd: &[OsString], err_w: RawFd, ks_r: RawFd, co_w: RawFd, ce_w: RawFd) -> ! {
     // an empty command list is the `ENOENT` class before any syscall
     // (it lands in the same 127 class as a missing binary)
     if cmd.is_empty() {
-        child_abort(libc::ENOENT, err_w);
+        report_exec_failure(libc::ENOENT, err_w);
     }
     // section 4.5 invariant 4: own session and process group —
     // group-wide signals (the call VM's own console Ctrl-C) never
     // reach the child; signals are a master-local event and do not
     // cross the channel
     if let Err(e) = procx::setsid() {
-        child_abort(e, err_w);
+        report_exec_failure(e, err_w);
     }
     let wired = procx::dup2(ks_r, 0).is_ok()
         && procx::dup2(co_w, 1).is_ok()
         && procx::dup2(ce_w, 2).is_ok();
     if !wired {
-        child_abort(libc::EIO, err_w);
+        report_exec_failure(libc::EIO, err_w);
     }
     // the session-pipe ends now living under 0/1/2 must survive the
     // `execve`: the CLOEXEC flag is cleared on the kept fds after
@@ -652,17 +635,19 @@ fn child_side(cmd: &[OsString], err_w: RawFd, ks_r: RawFd, co_w: RawFd, ce_w: Ra
     let argv: Vec<&OsStr> = cmd.iter().map(OsString::as_os_str).collect();
     match procx::execvp(&argv) {
         Ok(()) => unreachable!("execvp returns only on failure"),
-        Err(e) => child_abort(e, err_w),
+        Err(e) => report_exec_failure(e, err_w),
     }
 }
 
-/// One classified byte on the err lane, then `_exit` — the byte is
-/// the whole report (section 4.5 invariant 3):
-///   `1` = `{ENOENT, EACCES, ENOEXEC}` — the not-found/permission
-///   class → 127; `2` = every other errno — the catch-all → 126.
-/// The `_exit` code matches the confirmation the parent will send;
-/// the parent ignores it either way.
-fn child_abort(errno: i32, err_w: RawFd) -> ! {
+/// The child's only failure exit: report the failed `exec` to the
+/// parent — one classified byte on the err lane (section 4.5
+/// invariant 3: the byte is the whole report) — then `_exit` with
+/// the matching code.  The class: `1` = `{ENOENT, EACCES,
+/// ENOEXEC}` (not-found/permission) → 127; `2` = every other errno
+/// (the catch-all) → 126.  The `_exit` code matches the
+/// confirmation the parent will send; the parent ignores it either
+/// way.
+fn report_exec_failure(errno: i32, err_w: RawFd) -> ! {
     let byte: i32 = if matches!(errno, libc::ENOENT | libc::EACCES | libc::ENOEXEC) {
         1
     } else {
@@ -672,15 +657,18 @@ fn child_abort(errno: i32, err_w: RawFd) -> ! {
     procx::die(if byte == 1 { 127 } else { 126 });
 }
 
-/// The parent's err-lane phase (section 4.4.4): `poll([err_r, chld_rd])` — the
-/// lane resolves by exactly one of three events, with no spinning and
-/// no time-out (section 4.4.4: bounded by construction):
+/// The parent's half of the spawn (section 4.4.4): settle how the
+/// child's `exec` went — clean, a classified failure, or a child
+/// that died before it could report — and hand back the `Boot` the
+/// spawn step confirms.  Poll the err lane against the death pipe
+/// (`poll([err_r, chld_rd])`), no spinning, no time-out (section
+/// 4.4.4: bounded by construction), until exactly one event decides:
 ///
 ///   * `err_r` EOF (the `CLOEXEC` write end closed itself at the
 ///     successful `exec`) ⇒ clean: `Spawned`, the caller confirms `0`;
-///   * `err_r` byte `1`/`2` ⇒ the child reported a classified `exec`
-///     failure ⇒ confirmation 127/126, `process_exit = 0` (the
-///     confirmation carries the code; the process exits 0);
+///   * `err_r` byte `1`/`2` (the child's classified report) ⇒
+///     confirmation 127/126, `process_exit = 0` (the confirmation
+///     carries the code; the process exits 0);
 ///   * the death byte first (the child lost the race) ⇒ one
 ///     non-blocking drain of `err_r`: a byte present is the same
 ///     confirmation as above; an EOF means the `exec` had already
@@ -688,7 +676,7 @@ fn child_abort(errno: i32, err_w: RawFd) -> ! {
 ///     the child and reports its real status); any other
 ///     byte settles the 126 `child died before exec` with
 ///     `process_exit = 1` (the err-lane phase of section 4.4.4).
-fn gate(
+fn settle_boot(
     nice: String,
     chld_rd: RawFd,
     err_r: RawFd,
@@ -700,8 +688,8 @@ fn gate(
     loop {
         let ready = procx::poll_wait(&[err_r, chld_rd]);
         if ready.has(0) {
-            match read_gate(err_r) {
-                GateRead::Eof => {
+            match read_err_lane(err_r) {
+                ErrLaneRead::Eof => {
                     // the err lane is spent; the parent closes it —
                     // the child's session pipes come back with it
                     procx::close(err_r);
@@ -712,25 +700,25 @@ fn gate(
                         err_r: session_err_r,
                     };
                 }
-                GateRead::Byte(1) => {
+                ErrLaneRead::Byte(1) => {
                     return Boot::Failed {
                         code: 127,
                         msg: format!("cannot execute {nice}: no such file or directory"),
                         process_exit: 0,
                     };
                 }
-                GateRead::Byte(2) => {
+                ErrLaneRead::Byte(2) => {
                     return Boot::Failed {
                         code: 126,
                         msg: format!("cannot execute {nice}: exec failed"),
                         process_exit: 0,
                     };
                 }
-                GateRead::Again | GateRead::Fault => continue,
+                ErrLaneRead::Again | ErrLaneRead::Fault => continue,
                 // a lane byte that is neither `1` nor `2`: corruption
                 // class — the report is garbage, and the err-lane phase settles
                 // it the way it settles a death without a byte
-                GateRead::Byte(_) => {
+                ErrLaneRead::Byte(_) => {
                     return Boot::Failed {
                         code: 126,
                         msg: "child died before exec".to_owned(),
@@ -744,22 +732,22 @@ fn gate(
             // must still be in the pipe — the child writes it before
             // its `_exit`, so it cannot be behind this wake
             let _ = procx::read_some(chld_rd, &mut [0u8; 64]);
-            match read_gate(err_r) {
-                GateRead::Byte(1) => {
+            match read_err_lane(err_r) {
+                ErrLaneRead::Byte(1) => {
                     return Boot::Failed {
                         code: 127,
                         msg: format!("cannot execute {nice}: no such file or directory"),
                         process_exit: 0,
                     };
                 }
-                GateRead::Byte(2) => {
+                ErrLaneRead::Byte(2) => {
                     return Boot::Failed {
                         code: 126,
                         msg: format!("cannot execute {nice}: exec failed"),
                         process_exit: 0,
                     };
                 }
-                GateRead::Eof => {
+                ErrLaneRead::Eof => {
                     // the write end closed itself at a successful `exec`
                     // before the death arrived: a spawned child that
                     // later died; the session loop reaps it and the
@@ -772,20 +760,20 @@ fn gate(
                         err_r: session_err_r,
                     };
                 }
-                GateRead::Byte(_) => {
+                ErrLaneRead::Byte(_) => {
                     return Boot::Failed {
                         code: 126,
                         msg: "child died before exec".to_owned(),
                         process_exit: 1,
                     };
                 }
-                GateRead::Again | GateRead::Fault => continue,
+                ErrLaneRead::Again | ErrLaneRead::Fault => continue,
             }
         }
     }
 }
 
-enum GateRead {
+enum ErrLaneRead {
     Byte(u8),
     Eof,
     Again,
@@ -795,12 +783,12 @@ enum GateRead {
 /// One byte off the (non-blocking) err lane; `Again` is the
 /// signal-death empty pipe; `Fault` a real read error (defensive
 /// class — the err-lane phase re-polls, the death wake will settle it).
-fn read_gate(err_r: RawFd) -> GateRead {
+fn read_err_lane(err_r: RawFd) -> ErrLaneRead {
     let mut buf = [0u8; 1];
     match procx::read_some(err_r, &mut buf) {
-        Ok(0) => GateRead::Eof,
-        Ok(_) => GateRead::Byte(buf[0]),
-        Err(libc::EAGAIN) => GateRead::Again,
-        Err(_) => GateRead::Fault,
+        Ok(0) => ErrLaneRead::Eof,
+        Ok(_) => ErrLaneRead::Byte(buf[0]),
+        Err(libc::EAGAIN) => ErrLaneRead::Again,
+        Err(_) => ErrLaneRead::Fault,
     }
 }

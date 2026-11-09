@@ -25,7 +25,7 @@
 //! Reaping sites (spec section 5.3 "the seven named places" — this
 //! end holds five): the defensive `waitpid(WNOHANG)` right after the
 //! fork; the proxy-death reaping (inside `proxy_death_report`,
-//! which settles any pre-session lane failure — the delivery write,
+//! which settles any pre-session channel failure — the delivery write,
 //! the readiness frame read, the exec-request write, the exec-reply
 //! read — on the proxy's status; the delivery position alone
 //! scrapes the wire spec §3.2.3 residue first and falls through); the
@@ -102,8 +102,8 @@ fn build_helper_line(n: usize, debug: bool) -> String {
     line
 }
 
-/// State 1: the parsed CLI — the members the boot-data phase and its
-/// successors need.  Prior to opening the session to the remote side.
+/// State 1: the parsed CLI — the session to the remote side is still
+/// unopened.
 struct ReadyForConnection {
     /// `-d` — this run's debug switch (section 4.8).
     debug: bool,
@@ -331,13 +331,8 @@ impl Protocol for ReadyForConnection {
     }
 }
 
-/// State 2: the boot data and the proxy pipes, ready for the fork
-/// (section 4.3.3).  The fork splits here: the child wires itself
-/// (own process group, the two pipes onto `0`/`1`, the sweep) and
-/// execs — or dies classified; that branch never returns.  The
-/// parent closes the child-side ends, takes one defensive
-/// non-blocking `waitpid` (reaping site 1), and hands off the
-/// boot.
+/// State 2: the boot data and the proxy pipes are ready — the proxy
+/// fork (section 4.3.3) is next.
 struct QrexecRunning {
     /// The called VM — the `qrexec-client-vm` argument (child-side
     /// only; the parent never needs it again).
@@ -350,12 +345,11 @@ struct QrexecRunning {
     line: String,
     argv: Vec<OsString>,
     /// The proxy-stdin pipe ends: the child takes the read end onto
-    /// fd `0`, the parent keeps the write end as the channel lane.
+    /// fd `0`, the parent keeps the write end as the channel.
     proxy_in_r: RawFd,
     proxy_in_w: RawFd,
     /// The proxy-stdout pipe ends: the child takes the write end
-    /// onto fd `1`, the parent keeps the read end as the channel
-    /// lane.
+    /// onto fd `1`, the parent keeps the read end as the channel.
     proxy_out_r: RawFd,
     proxy_out_w: RawFd,
     /// The death pipe's read end — the uniform wake fd of both
@@ -441,11 +435,8 @@ impl Protocol for QrexecRunning {
     }
 }
 
-/// State 3: the proxy is up, the channel is open, the boot
-/// data in hand — ready for the boot delivery (section 4.3.4, first
-/// half): the helper line with its trailing newline, then exactly N
-/// raw artifact bytes, one writer, the partial-write loop,
-/// completely.
+/// State 3: the proxy is up, the channel is open, the boot data in
+/// hand — the boot delivery (section 4.3.4, first half) is next.
 struct BootstrapDelivery {
     /// The artifact bytes (section 4.3.2) — the exact `N` the helper
     /// line publishes, streamed after the helper line.
@@ -456,10 +447,10 @@ struct BootstrapDelivery {
     argv: Vec<OsString>,
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
-    /// The channel lane master→proxy (the proxy's stdin) — boot
+    /// The channel master→proxy (the proxy's stdin) — boot
     /// traffic and the stream-0 frames leave here.
     proxy_in: RawFd,
-    /// The channel lane proxy→master (the proxy's stdout) — the
+    /// The channel proxy→master (the proxy's stdout) — the
     /// confirmations and the session frames arrive here.
     proxy_out: RawFd,
     /// The death pipe's read end — the uniform wake fd of the
@@ -477,7 +468,7 @@ impl Protocol for BootstrapDelivery {
 
     fn step(self) -> Result<Handshake, Outcome> {
         // section 4.3.4, first half: boot data on the
-        // not-yet-session lane.  One writer, the partial-write loop,
+        // not-yet-session channel.  One writer, the partial-write loop,
         // completely: the helper line with its trailing newline, then
         // exactly N raw artifact bytes — the fake harness (and the real
         // service) hand the remainder of this stdin to the delivered
@@ -523,33 +514,20 @@ impl Protocol for BootstrapDelivery {
     }
 }
 
-/// State 4: the boot is delivered — the command handshake
-/// (wire spec section 3.3, the section 4.3.4 second half): the
-/// readiness frame read (the remote proves it is on the lane
-/// before any command byte moves), the `ExecRequest` frame write
-/// (the code byte, the u32 BE command block length, the NUL-joined
-/// argv block), then the exec reply frame read — a lengthless
-/// `ExecAck` (accepted) or `ExecNAK` (refused), read as a
-/// one-of-two by `frame::read_either` — all synchronous boot
-/// traffic on the lane
-/// the frames use (the `ExecRequest` frame rides the master->channel
-/// pipe, the exec reply rides channel->master back — the two
-/// distinct pipe ends); every lane-fault settles by the proxy-death
-/// report (section 4.3.4 item 3).  The wire spec §3.2.3 residue is pre-`Ready`
-/// only: the delivery position alone can read it whole (the
-/// readiness position's failed frame read has already consumed its
-/// code byte).  `AwaitSpawn` follows: the confirmation phase
-/// (section 4.3.5).
+/// State 4: the boot is delivered — the command handshake (wire
+/// spec section 3.3, the section 4.3.4 second half) is next; the
+/// confirmation phase (`AwaitSpawn`, section 4.3.5) follows only
+/// the accepted handshake.
 struct Handshake {
     /// The NUL-joined command block the handshake promises
     /// (wire spec section 3.3).
     argv: Vec<OsString>,
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
-    /// The channel lane master→proxy (the proxy's stdin) — the
+    /// The channel master→proxy (the proxy's stdin) — the
     /// stream-0 frames leave here.
     proxy_in: RawFd,
-    /// The channel lane proxy→master (the proxy's stdout) — the
+    /// The channel proxy→master (the proxy's stdout) — the
     /// confirmation arrives here.
     proxy_out: RawFd,
     /// The death pipe's read end — the uniform wake fd (section 4.9).
@@ -566,13 +544,12 @@ impl Protocol for Handshake {
 
     fn step(self) -> Result<AwaitSpawn, Outcome> {
         // --- the command handshake (section 4.3.4, second half /
-        // wire spec section 3.3): the readiness frame read (the remote proves
-        // it is on the lane before any command byte moves), the
-        // ExecRequest frame write (the code byte, the u32 BE command
-        // block length, the NUL-joined argv block), then the exec
-        // reply frame read (ExecAck or ExecNAK).  All synchronous
-        // boot traffic on the lane the frames use (the ExecRequest
-        // frame rides the master->channel pipe, the exec reply rides
+        // wire spec section 3.3): the readiness frame read (the
+        // remote proves it is on the lane before any command byte
+        // moves), the ExecRequest frame write, then the exec reply
+        // frame read (ExecAck or ExecNAK).  All synchronous boot
+        // traffic on the lane the frames use (the ExecRequest frame
+        // rides the master->channel pipe, the exec reply rides
         // channel->master back — the two distinct pipe ends); every
         // lane-fault settles by the proxy-death report (section
         // 4.3.4 item 3) — the same settlement as the delivery
@@ -580,9 +557,9 @@ impl Protocol for Handshake {
 
         // step b: the readiness read, before the command frame is
         // published.  A genuine EIO keeps its own line (code 1,
-        // mirroring `AwaitSpawn`).  The two lane-fault classes
+        // mirroring `AwaitSpawn`).  The two channel-fault classes
         // settle by the proxy-death report (section 4.3.4 item 3):
-        // EOF — the lane closed; the refused-request race can land
+        // EOF — the channel closed; the refused-request race can land
         // here (the delivery write won, the proxy died before the
         // readiness frame).  A wrong code byte — the parked wire spec §3.2.3
         // residue surfaces here as its leading byte (unknown control
@@ -598,7 +575,7 @@ impl Protocol for Handshake {
                 ));
                 return Err(Outcome::Code(1));
             }
-            Err(frame::FrameReadError::EOFBeforeCommandCode) => {
+            Err(frame::FrameReadError::IncompleteHeaderRead { .. }) => {
                 return Err(proxy_death_report(
                     self.chld_rd,
                     self.pid,
@@ -606,9 +583,8 @@ impl Protocol for Handshake {
                 ));
             }
             // a wrong code byte — the residue's leading byte, or a
-            // protocol violation; the remaining `FrameReadError`
-            // variants are structurally unreachable from the
-            // lengthless `Ready`
+            // protocol violation; the payload-read variants are
+            // structurally unreachable from the `Ready`
             Err(e) => {
                 return Err(proxy_death_report(
                     self.chld_rd,
@@ -632,10 +608,10 @@ impl Protocol for Handshake {
         }
         // Up to here, the command has been written successfully.
 
-        // step d: the exec reply — the remote's one lengthless
-        // frame: ExecAck (the command was accepted) or ExecNAK (it
-        // was refused).  A genuine EIO keeps its own line (code
-        // 1).  The lane-fault classes settle by the proxy-death
+        // step d: the exec reply — the remote's one reply frame:
+        // ExecAck (the command was accepted) or ExecNAK (it was
+        // refused).  A genuine EIO keeps its own line (code
+        // 1).  The channel-fault classes settle by the proxy-death
         // report.  No scrape — the residue moment is over (`Ready`
         // has landed; section 4.4.2: the remote sends it before the
         // child is born); the framed spawn report that follows the
@@ -656,7 +632,7 @@ impl Protocol for Handshake {
                 ));
                 return Err(Outcome::Code(1));
             }
-            Err(frame::FrameReadError::EOFBeforeCommandCode) => {
+            Err(frame::FrameReadError::IncompleteHeaderRead { .. }) => {
                 return Err(proxy_death_report(
                     self.chld_rd,
                     self.pid,
@@ -664,9 +640,9 @@ impl Protocol for Handshake {
                 ));
             }
             // a wrong code byte — protocol violation or corruption
-            // (the residue moment is over); the remaining
-            // `FrameReadError` variants are structurally
-            // unreachable from the lengthless `ExecAck`/`ExecNAK`
+            // (the residue moment is over); the payload-read
+            // variants are structurally unreachable from the
+            // `ExecAck`/`ExecNAK`
             Err(e) => {
                 return Err(proxy_death_report(
                     self.chld_rd,
@@ -687,26 +663,16 @@ impl Protocol for Handshake {
     }
 }
 
-/// State 5: the confirmation phase (section 4.3.5) — the TTY stays
-/// out of the read list until the session loop; the read is the spawn
-/// report — the lengthless `SpawnConfirmation` (clean) or the
-/// `SpawnFault` (code + message), read as a one-of-two by
-/// `frame::read_either` — all-or-nothing, no accumulator: the remote
-/// writes it with one full-or-error write, so poll-ready on the lane
-/// means the frame (or its death) is on it (wire spec section 3.3: the
-/// confirmation follows the reply).  The proxy may die before the
-/// confirmation arrives; the two possibilities are distinguished,
-/// never polled.  There is no seed: the exec reply read (in
-/// `Handshake`) consumed only the reply frame's code byte, so any
-/// confirmation the remote queued behind it is on the lane for this
-/// step's first frame read.
+/// State 5: the handshake was accepted — the confirmation phase
+/// (section 4.3.5) is next; the session follows only the clean spawn
+/// report.
 struct AwaitSpawn {
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
-    /// The channel lane master→proxy (the proxy's stdin) — the
+    /// The channel master→proxy (the proxy's stdin) — the
     /// stream-0 frames leave here.
     proxy_in: RawFd,
-    /// The channel lane proxy→master (the proxy's stdout) — the
+    /// The channel proxy→master (the proxy's stdout) — the
     /// confirmation arrives here.
     proxy_out: RawFd,
     /// The death pipe's read end — the uniform wake fd (section 4.9).
@@ -726,12 +692,12 @@ impl Protocol for AwaitSpawn {
         // — the TTY stays out of the read list until the session loop.
         // The proxy may die before the confirmation arrives; the two
         // possibilities are distinguished here, never polled.  The
-        // read is the spawn report — the lengthless SpawnConfirmation
-        // (clean) or the SpawnFault (code + message), read as a
-        // one-of-two by frame::read_either — all-or-nothing, no
-        // accumulator: the remote writes it with one full-or-error
-        // write, so poll-ready on the lane means the frame (or its
-        // death) is on it (wire spec section 3.3: the confirmation follows the
+        // read is the spawn report — the SpawnConfirmation (clean)
+        // or the SpawnFault, read as a one-of-two by
+        // frame::read_either — all-or-nothing, no accumulator: the
+        // remote writes it with one full-or-error write, so
+        // poll-ready on the lane means the frame (or its death) is
+        // on it (wire spec section 3.3: the confirmation follows the
         // reply).
         loop {
             let ready = procx::poll_wait(&[self.proxy_out, self.chld_rd]);
@@ -794,19 +760,16 @@ impl Protocol for AwaitSpawn {
     }
 }
 
-/// State 6 (terminal): the session — the section 2.4 fd inventory
-/// made concrete: the proxy pid and its two channel ends, the
-/// death-pipe read (and write end, held open until the run settles),
-/// the saved stderr.  Work: the session loop (section 4.3.7) and
-/// the P18 closeout — every master terminal status settles here,
-/// through the single status point.
+/// State 6 (terminal): the spawn was confirmed clean — the session
+/// (section 4.3.7); every master terminal status settles here,
+/// through the single status point (section 4.7).
 struct Session {
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
-    /// The channel lane master→proxy (the proxy's stdin) — the
+    /// The channel master→proxy (the proxy's stdin) — the
     /// stream-0 frames leave here.
     proxy_in: RawFd,
-    /// The channel lane proxy→master (the proxy's stdout) — the
+    /// The channel proxy→master (the proxy's stdout) — the
     /// session frames arrive here.
     proxy_out: RawFd,
     /// The death pipe's read end — the uniform wake fd of the session
@@ -996,7 +959,7 @@ fn scrape_confirmation(ch_r: RawFd, scratch: &mut [u8]) -> Option<(u16, Vec<u8>)
     frame::parse_confirmation(&acc).map(|(c, m)| (c, m.to_vec()))
 }
 
-/// §4.3.4 pre-session lane-fault settlement (spec section 5.5
+/// §4.3.4 pre-session channel-fault settlement (spec section 5.5
 /// L2/L3): the proxy-death report, shared by all four pre-session
 /// positions — the delivery write (the bootstrap) and the readiness
 /// frame read, the exec-request write, the exec-reply read (the
@@ -1004,20 +967,20 @@ fn scrape_confirmation(ch_r: RawFd, scratch: &mut [u8]) -> Option<(u16, Vec<u8>)
 /// scraped at its own position — the delivery write, the one where
 /// it is readable); the proxy's own death is the report — a refused
 /// request (the real client's "Request refused") dies the proxy
-/// with the lane empty — so the master reaps it (reaping site 2:
+/// with the channel empty — so the master reaps it (reaping site 2:
 /// drain the death pipe, non-blocking `waitpid`, section 5.3) and
 /// settles on the proxy's status; only when that status is also
 /// unreadable (the defensive post-fork reap already took it — or
 /// the proxy is still alive, the wrong-frame protocol-violation
 /// case) does the wire spec §3.4 125 "no confirmation / the service did not
 /// report" silence class rule.  `context` names the failed
-/// position and the lane state — a closed lane (a write EPIPE, a
-/// read EOF) or a wrong frame on the lane — and rides both
+/// position and the channel state — a closed channel (a write EPIPE, a
+/// read EOF) or a wrong frame on the channel — and rides both
 /// settlement lines.
 fn proxy_death_report(chld_rd: RawFd, pid: libc::pid_t, context: &str) -> Outcome {
-    // reaping site 2: the proxy-death reaping — a closed lane
+    // reaping site 2: the proxy-death reaping — a closed channel
     // (write EPIPE, read EOF) proves the proxy is gone and its
-    // status is the report; a wrong frame on the lane is the dead
+    // status is the report; a wrong frame on the channel is the dead
     // remote's residue (the proxy is gone — same report) or a
     // protocol violation (the proxy may be alive — the 125 class
     // below)
@@ -1158,8 +1121,8 @@ mod tests {
         w
     }
 
-    /// L2/L3 scrape: a dead remote's confirmation parked on the lane
-    /// (then EOF) settles on the confirmation; a dead lane with
+    /// L2/L3 scrape: a dead remote's confirmation parked on the channel
+    /// (then EOF) settles on the confirmation; a dead channel with
     /// nothing on it and a truncated one both settle on None (the 125
     /// "no confirmation" class).
     #[test]
@@ -1181,7 +1144,7 @@ mod tests {
 
         let (rd, wr) = procx::pipe().unwrap();
         procx::write_all(wr, b"\x00\x7e\x00").unwrap(); // mid-confirmation
-        procx::close(wr); // then the lane dies: never becomes complete
+        procx::close(wr); // then the channel dies: never becomes complete
         assert_eq!(scrape_confirmation(rd, &mut [0u8; 8]), None);
         procx::close(rd);
     }

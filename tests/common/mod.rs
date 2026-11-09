@@ -15,8 +15,13 @@
 //! the case watchdogs, no thread-per-socket machinery of its own
 //! (the two small drainers below keep the master's own output pipes
 //! flowing while the case thread judges the chain).
+//!
+//! `dead_code` is allowed for the whole module: the six suites each
+//! compile this toolbox and each drives only its own slice of it, so
+//! "never used" in one suite is the shape of the module, not a smell.
 
-use std::collections::HashSet;
+#![allow(dead_code)]
+
 use std::fs;
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
@@ -36,6 +41,7 @@ pub const SIZE_BUDGET: u64 = 1_572_864; // spec section 5.4: 1.5 MiB
 pub const CASE_TIMEOUT: Duration = Duration::from_secs(30);
 
 static LANE_SEQ: AtomicU32 = AtomicU32::new(0);
+static LANE_NONCE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
 /// The artifact cargo built for THIS invocation (the same profile the
 /// `make client` recipe installs): every driver points at it, so a
@@ -76,20 +82,72 @@ pub fn fake_proxy_bin() -> &'static str {
     env!("CARGO_BIN_EXE_fake-qrsh-proxy")
 }
 
+/// The lane identity's random half: pids wrap and get reused on a
+/// loaded box, so a bare pid is not a stable identity — a reused pid
+/// re-lands on a dead run's stale lane.  One 32-bit kernel random
+/// per process; every lane of this process shares it.
+fn lane_nonce() -> u32 {
+    *LANE_NONCE.get_or_init(|| {
+        let mut b = [0u8; 4];
+        match fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b).map(|_| b))
+        {
+            Ok(b) => u32::from_ne_bytes(b),
+            Err(_) => 0x0100_0001,
+        }
+    })
+}
+
+/// The calling thread's OS id, the ledger's per-row identity.
+fn thread_id() -> u32 {
+    // /proc/self/stat's first field is the TGID on this box, not the
+    // thread's own id — gettid() is the source of truth
+    unsafe { libc::gettid() as u32 }
+}
+
+/// The lane-copy ledger: one append per staging, before and after
+/// the copy.  A lane file exec'd with `Text file busy` (ETXTBSY)
+/// means some process held it open for writing at the exec; this
+/// staging copy is the only writer, so the ledger's per-copy
+/// start/end rows are the evidence of — or against — a concurrent
+/// same-path copy (the ETXTBSY root-cause hunt, Nov 2026).
+fn lane_ledger(tag: &str, lane: &Path) {
+    let path = repo_root().join("target/lane-copies.log");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        // format first, one write_all per line: this toolchain's
+        // write_fmt is not atomic on an append fd, so the full line
+        // must go out in a single write
+        let line = format!(
+            "{tag} {:.6} {} {} {}\n",
+            now_wall(),
+            std::process::id(),
+            thread_id(),
+            lane.display()
+        );
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 /// One private lane per call: a directory under target/ (deliberately
 /// OUT of the ephemeral trees the section 5.5 snapshot diff scans --
 /// /tmp, /var/tmp, /run/user/$EUID; the lanes are test machinery, not
 /// session residue) carrying the fake proxy installed as
 /// `qrexec-client-vm`, the name the master resolves through PATH.
-/// Lanes are numbered per process, so suites and cases running in
-/// parallel do not share one.
+/// Lanes are keyed by process id + a per-process nonce, so suites
+/// and cases running in parallel do not share one, and a reused pid
+/// never re-lands on a dead run's stale lane.
 pub fn fake_lane() -> PathBuf {
     let n = LANE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let lane = repo_root()
-        .join("target")
-        .join(format!("fakelanes-{}-{n}", std::process::id()));
+    let lane = repo_root().join("target").join(format!(
+        "fakelanes-{}-{}-{n}",
+        std::process::id(),
+        lane_nonce()
+    ));
+    lane_ledger("copy-start", &lane);
     fs::create_dir_all(&lane).expect("create the fake lane");
     fs::copy(fake_proxy_bin(), lane.join("qrexec-client-vm")).expect("stage the fake proxy");
+    lane_ledger("copy-done", &lane);
     lane
 }
 
@@ -364,10 +422,13 @@ pub fn kill_pg(pgid: u32, sig: i32) {
 }
 
 /// Belt-and-brace sweep: stop the remnants a session left behind,
-/// under their EXACT cmdline (never pkill-by-name -- the suite's
-/// local-artifact hygiene, e.g. the `sleep 300` orphans).  Every
-/// exact match is signalled.
-pub fn scavenge_cmdline(cmdline: &[u8], sig: i32) -> Vec<u32> {
+/// under their EXACT cmdline, scoped to THIS run — the match must
+/// carry this run's lane in its environment (PATH — inherited from
+/// the master through the helper to every session process), so an
+/// identical flight in flight in a concurrent run is never signalled
+/// (its level-2 process is exactly what that run's chain wait is
+/// watching for).  Every exact match in this run's lane is signalled.
+pub fn scavenge_cmdline(cmdline: &[u8], env_mark: &[u8], sig: i32) -> Vec<u32> {
     let entry = match fs::read_dir("/proc") {
         Ok(e) => e,
         _ => return Vec::new(),
@@ -383,7 +444,13 @@ pub fn scavenge_cmdline(cmdline: &[u8], sig: i32) -> Vec<u32> {
             Ok(p) => p,
             Err(_) => continue,
         };
-        if pid != self_pid && cmdline_of(pid).as_deref() == Some(cmdline) {
+        if pid == self_pid || cmdline_of(pid).as_deref() != Some(cmdline) {
+            continue;
+        }
+        let mine = fs::read(format!("/proc/{pid}/environ"))
+            .map(|env| env.windows(env_mark.len()).any(|w| w == env_mark))
+            .unwrap_or(false);
+        if mine {
             kill_pid(pid, sig);
             hit.push(pid);
         }
@@ -412,10 +479,10 @@ pub fn wait_remote_ready(
     None
 }
 
-/// Wait until the master's descendant chain is `levels` deep (the
-/// remote role alive means its spawn-then-confirm handshake is done),
-/// then a short grace so the confirmation reaches the master's
-/// parser; returns the level-1 pid (the proxy) or None.
+/// Wait until the master's descendant chain is `levels` deep — the
+/// depth proves the fork, not the confirmation (the remote sends its
+/// spawn report after fork + settle) — then a short grace; returns
+/// the level-1 pid (the proxy) or None.
 pub fn wait_proxy_chain(master_pid: u32, levels: usize, deadline: Duration) -> Option<u32> {
     let end = Instant::now() + deadline;
     while Instant::now() < end {
@@ -541,6 +608,35 @@ pub fn wait_journal_lines(
     }
 }
 
+/// `wait_journal_lines` scoped to one process's lines: concurrent
+/// runs emit identical marker lines (same command, same ident), so
+/// only the lines tagged `[pid]:` count as this run's evidence.
+pub fn wait_journal_lines_for(
+    pid: u32,
+    ident: &str,
+    since: f64,
+    until: f64,
+    deadline: Duration,
+    marker: &str,
+) -> Option<Vec<String>> {
+    let tag = format!("[{pid}]:");
+    let end = Instant::now() + deadline;
+    loop {
+        let cur = journal_lines(ident, since, until);
+        let settled = match &cur {
+            None => return None,
+            Some(lines) => lines
+                .iter()
+                .filter(|l| l.contains(&tag))
+                .any(|l| l.contains(marker)),
+        };
+        if settled || Instant::now() >= end {
+            return cur;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
 // ------------------------------------------------------------------
 // section 5.5: the filesystem snapshot (deterministic test)
 // ------------------------------------------------------------------
@@ -549,26 +645,7 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// `path inode` line set under the ephemeral trees the helper may
-/// stage into (/run/user/$EUID first, then /tmp, /var/tmp -- spec
-/// wire spec section 3.2.2).
-pub fn fs_snapshot() -> HashSet<String> {
-    let mut lines = HashSet::new();
-    let uid_dir = format!("/run/user/{}", uid());
-    for d in ["/tmp", "/var/tmp", uid_dir.as_str()] {
-        if let Ok(output) = Command::new("find")
-            .args([d, "-xdev", "-printf", "%p %i\n"])
-            .output()
-        {
-            for l in String::from_utf8_lossy(&output.stdout).lines() {
-                if !l.is_empty() {
-                    lines.insert(l.to_string());
-                }
-            }
-        }
-    }
-    lines
-}
+
 
 // ------------------------------------------------------------------
 // the channel codec (wire spec section 3.5 frame shape, wire spec
@@ -595,23 +672,29 @@ pub struct Frame {
 
 /// The framed spawn report at the front of `raw` (wire spec section 3.3: it
 /// leaves after the exec reply, before any session frame): the
-/// lengthless clean report (code `21`) or the fault report (code
-/// `22` + u32-BE payload len + u16-BE code + msg).  Returns the
+/// no-payload clean report (code `21`) or the fault report (code
+/// `22` + 3-byte-BE payload len + u16-BE code + msg).  Returns the
 /// report code (0 for clean), the message's start offset, and the
 /// frame's end offset; None when the report is absent or truncated
 /// at the cut.
 fn spawn_report_head(raw: &[u8]) -> Option<(u16, usize, usize)> {
     match raw.first()? {
-        21 => Some((0, 1, 1)), // clean: no message
+        21 => {
+            if raw.len() < 4 || raw[1..4] != [0u8; 3] {
+                return None;
+            }
+            Some((0, 4, 4)) // clean: no message
+        }
         22 => {
-            if raw.len() < 5 {
+            if raw.len() < 4 {
                 return None;
             }
-            let n = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
-            if raw.len() < 5 + n || n < 2 {
+            let n =
+                (((raw[1] as u32) << 16) | ((raw[2] as u32) << 8) | raw[3] as u32) as usize;
+            if raw.len() < 4 + n || n < 2 {
                 return None;
             }
-            Some((u16::from_be_bytes([raw[5], raw[6]]), 7, 5 + n))
+            Some((u16::from_be_bytes([raw[4], raw[5]]), 6, 4 + n))
         }
         _ => None,
     }
@@ -745,7 +828,7 @@ pub struct DriveRes {
     /// Session time: from the handshake round-trip to the child's
     /// reaping -- the full remote lifetime.
     pub dt: f64,
-    /// The exec reply (the remote's one lengthless frame after the
+    /// The exec reply (the remote's one no-payload frame after the
     /// `ExecRequest`: 20 = the command was accepted, 19 = refused);
     /// None if the channel EOF'd before it.
     pub exec_reply: Option<u8>,
@@ -755,7 +838,7 @@ pub struct DriveRes {
 
 pub struct DriveOpts {
     /// The command block length in the `ExecRequest` frame header
-    /// (u32 BE), usually `enc(cmd).len()`.
+    /// (3-byte BE), usually `enc(cmd).len()`.
     pub block_len: u32,
     /// The `ExecRequest` payload (the NUL-joined command block) — or
     /// None to write NO payload bytes: the frame carries the code
@@ -840,17 +923,27 @@ fn chan_write(fd: &OwnedFd, mut buf: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_one_byte(fd: &OwnedFd, deadline: &Instant) -> Option<u8> {
+/// One control frame off the channel, returning its code (section
+/// 3.3).  Every control frame the remote sends before the frame lane
+/// is no-payload, so a non-zero length is a protocol violation
+/// (treated like EOF).  None on EOF, channel death, or a non-zero
+/// length.
+fn read_control_header(fd: &OwnedFd, deadline: &Instant) -> Option<u8> {
     use std::io::ErrorKind;
-    let mut b = [0u8; 1];
-    loop {
-        match chan_read(fd, &mut b, deadline) {
-            Ok(n) if n >= 1 => return Some(b[0]),
-            Ok(_) => return None, // EOF before the byte
+    let mut h = [0u8; 4];
+    let mut got = 0usize;
+    while got < h.len() {
+        match chan_read(fd, &mut h[got..], deadline) {
+            Ok(n) if n >= 1 => got += n,
+            Ok(_) => return None, // EOF before the header completed
             Err(e) if e.kind() == ErrorKind::TimedOut => {} // quiet tick: keep waiting
             Err(_) => return None, // channel dead
         }
     }
+    if h[1..] != [0u8; 3] {
+        return None; // the length must be zero
+    }
+    Some(h[0])
 }
 
 /// Speak the wire spec section 3.3 handshake against the remote role on our own
@@ -921,35 +1014,36 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
 
     let deadline = Instant::now() + opts.deadline;
     // the handshake (synchronous boot traffic on the channel before
-    // the frame lane exists): the lengthless `Ready` frame (the
+    // the frame lane exists): the no-payload `Ready` frame (the
     // remote proves it is on the lane), the full `ExecRequest` frame
-    // (code + u32-BE block length + the promised bytes) in one
-    // write, the exec reply — a lengthless `ExecAck` (accepted) or
+    // (code + 3-byte-BE block length + the promised bytes) in one
+    // write, the exec reply — a no-payload `ExecAck` (accepted) or
     // `ExecNAK` (refused).
-    let readiness = read_one_byte(
+    let readiness = read_control_header(
         ro.as_ref().ok_or("drive: channel already closed")?,
         &deadline,
     )
-    .ok_or("readiness: channel EOF before the byte")?;
+    .ok_or("readiness: channel EOF before the header")?;
     const READINESS: u8 = 17; // the readiness frame code (wire spec §3.3 a)
     if readiness != READINESS {
         return Err(format!(
-            "readiness: byte {readiness} (expected {READINESS})"
+            "readiness: code {readiness} (expected {READINESS})"
         ));
     }
-    let mut request = Vec::with_capacity(5 + opts.block.as_ref().map_or(0, Vec::len));
+    let mut request = Vec::with_capacity(4 + opts.block.as_ref().map_or(0, Vec::len));
     request.push(18); // the ExecRequest frame code
-    request.extend_from_slice(&opts.block_len.to_be_bytes());
+    let l = opts.block_len;
+    request.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8]);
     if let Some(block) = &opts.block {
         request.extend_from_slice(block);
     }
     chan_write(rw.as_ref().ok_or("drive: channel already closed")?, &request)
         .map_err(|e| format!("exec request write: {e}"))?;
-    let exec_reply = read_one_byte(
+    let exec_reply = read_control_header(
         ro.as_ref().ok_or("drive: channel already closed")?,
         &deadline,
     )
-    .ok_or("exec reply: channel EOF before the byte")?;
+    .ok_or("exec reply: channel EOF before the header")?;
 
     // schedule: each non-sleep action's start time derived from the
     // sleeps that precede it; executed by deadline, so ordering holds
@@ -1003,8 +1097,9 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
                     // close the read end only after the spawn report
                     // is captured whole, so the raw capture always
                     // starts with it (the remote sends it right after
-                    // the exec reply: one lengthless byte for the
-                    // clean report, 5 + n for the fault report)
+                    // the exec reply: the 4-byte no-payload header
+                    // for the clean report, 4 + n for the fault
+                    // report)
                     let mut small = [0u8; 8];
                     use std::io::ErrorKind as Ek;
                     while spawn_report_head(&acc).is_none() {

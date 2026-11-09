@@ -18,7 +18,7 @@ SIZE_BUDGET := 1572864
 # dynamic-link default into a full static link of the host glibc; the
 # supply side on the build host is the glibc-static archives
 
-.PHONY: test test-qubes client dist rpm srpm
+.PHONY: build-tests test test-qubes client dist rpm srpm clippy
 
 all: $(XA)
 
@@ -42,8 +42,16 @@ $(XA): src/*.rs Cargo.toml Cargo.lock .cargo/config.toml
 # `make client`); the file rule does the work
 client: $(XA)
 
+build-tests: $(XA)
+	$(CARGO_RUST) build --tests --release
+
 test: $(XA)
 	$(CARGO_RUST) test --release
+
+clippy: $(XA)
+	$(CARGO_RUST) clippy --release
+
+qa: build-tests test clippy
 
 # Runs the spec section 5.5 Qubes matrix (T8..T17 against a real domain:
 #  make test-qubes VM=<qubes-vm-name>.  The domain must be disposable

@@ -7,18 +7,28 @@
 //! the published length, unlinks it, and fileless-execs the remote
 //! over the proxy's stdio.
 //!
-//! ONE sequential test: the global state (journal identity,
-//! /proc residue, the /tmp capture file) forbids parallelizing the
-//! flights — L1's default-path window is judged against what every
-//! later flight leaves behind.
+//! ONE sequential test: L1's window judgments read machine-global
+//! state, so the flights run in order inside this test.  Concurrent
+//! `make test` runs overlap freely — every global read is scoped to
+//! this run: the journal wait on this run's remote pid (the `[pid]:`
+//! tag in every line), the residue scan on this run's lane in the
+//! process env, the snapshot on the `.bsh` staging namespace judged
+//! on persistence (a concurrent run's millisecond helper dir can
+//! straddle at most one snapshot) and on the flight's own window (a
+//! concurrent run's by-design tamper residue is born seconds away
+//! from this flight), and `sweep_bsh_residue` never touches a dir a
+//! live flight holds.
 //!
-//!   L1  baseline: `bash -c 'echo L1; sleep 8; exit 7'` — master rc 7,
-//!       stream-#0 carries `L1\n`; the pre/post filesystem snapshot
-//!       diff under /tmp /var/tmp /run/user/$EUID is empty; mid-session
-//!       the remote's /proc/<pid>/exe reads `(deleted)` (fileless,
-//!       wire spec section 3.2); the 8 s flight makes the remote observable
-//!       under /proc mid-session, and the session ends with exactly
-//!       the default-path journal set over its own window
+//!   L1  baseline: `bash -c 'echo L1; sleep 1; exit 7'` — master rc 7,
+//!       stream-#0 carries `L1\n`; the no-trace snapshot diff under
+//!       /tmp /var/tmp /run/user/$EUID is empty — judged on the
+//!       `.bsh` staging namespace (wire spec section 3.2.2, the
+//!       helper's only writable place), entry vs post-flight
+//!       persistence; mid-session the remote's /proc/<pid>/exe reads
+//!       `(deleted)` (fileless, wire spec section 3.2); the 1 s
+//!       flight keeps the remote observable under /proc mid-session,
+//!       and the session ends with exactly the default-path journal
+//!       set over its own window
 //!   L2  lane-level short-N tamper (BSH_FAKE_TAMPER=short-n): the
 //!       length row must fire — 126, empty out/err
 //!   L3  the frozen-line shape assertion (section 5.5): BSH_FAKE_CAPTURE
@@ -34,12 +44,135 @@
 mod common;
 
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 
 use common::{
-    cmdline_of, fake_lane, fs_snapshot, harvest, now_wall, proc_alive, run_master, s,
-    scavenge_cmdline, start_master, wait_journal_lines, wait_remote_ready, IDENT_REMOTE,
+    cmdline_of, fake_lane, harvest, now_wall, proc_alive, run_master, s, scavenge_cmdline,
+    start_master, uid, wait_journal_lines, wait_journal_lines_for, wait_remote_ready,
+    IDENT_REMOTE,
 };
+
+// ------------------------------------------------------------------
+// residue hygiene (the section 3.2.2 staging namespace)
+// ------------------------------------------------------------------
+
+/// The paths any live process currently holds open (the
+/// /proc/*/fd/* readlinks) — the sweep's live-holder test: a flight
+/// staging into its own `.bsh.X` dir keeps the staged file open
+/// (`exec 3<"$d/b"`) from the length check to the remote exec, so it
+/// is never swept from under a live helper.
+fn open_paths() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    let Ok(entry) = fs::read_dir("/proc") else {
+        return set;
+    };
+    for d in entry.flatten() {
+        let name = d.file_name().to_string_lossy().into_owned();
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(format!("/proc/{name}/fd")) else {
+            continue;
+        };
+        for f in fds.flatten() {
+            if let Ok(t) = fs::read_link(f.path()) {
+                set.insert(t.to_string_lossy().into_owned());
+            }
+        }
+    }
+    set
+}
+
+/// A helper anywhere mid-bootstrap (any run): its cmdline carries
+/// the section 3.2.2 body until it exec's the remote over itself, so
+/// the marker is live exactly while a `.bsh.X` dir is being staged.
+/// While one is in flight the sweep defers its fresh-tamper
+/// deletions: a concurrent tamper flight's dir is holderless for the
+/// milliseconds between its length check and its `exec 3<`, and
+/// sweeping it would break that flight's exec (its rc would settle
+/// 1, not 126).
+fn helper_in_flight() -> bool {
+    let mark = b"bootstrap failed: length";
+    let Ok(entry) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for d in entry.flatten() {
+        let name = d.file_name().to_string_lossy().into_owned();
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(cl) = fs::read(format!("/proc/{name}/cmdline")) {
+            if cl.windows(mark.len()).any(|w| w == mark) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Clear the helper temp-namespace residue (`.bsh.XXXXXXXX` under the
+/// three stage roots, section 3.2.2) left by flights that died before
+/// their own `rm`/`rmdir` — the short-N tamper flight leaves it by
+/// design, and a killed master orphans its helper mid-staging.  Run
+/// at test entry and after the tamper flight, so a dead run cannot
+/// poison the next run's L1 window and the machine stops accumulating
+/// junk.  A dir a live flight stages into is protected: its staged
+/// file is held open until the helper exec's the remote, and while
+/// any helper is in flight the fresh tamper residue (the one moment
+/// a tamper dir is holderless) waits for a later sweep.  The rest —
+/// holderless, aged past 1 s — goes regardless of shape.
+fn sweep_bsh_residue(artifact_len: u64) {
+    let held = open_paths();
+    let defer = helper_in_flight();
+    for root in ["/tmp", "/var/tmp", &format!("/run/user/{}", uid())] {
+        let Ok(rd) = fs::read_dir(root) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if !name.as_os_str().as_bytes().starts_with(b".bsh.") || !e.path().is_dir() {
+                continue;
+            }
+            let dir = e.path();
+            let b = dir.join("b");
+            let live = held.contains(dir.to_string_lossy().as_ref())
+                || held.contains(b.to_string_lossy().as_ref());
+            if live {
+                continue;
+            }
+            let stale = fs::metadata(&dir)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .map_or(false, |age| age > s(1.0));
+            let tamper = fs::metadata(&b).map_or(false, |m| m.len() == artifact_len / 2);
+            if stale || (!defer && tamper) {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// The `.bsh.XXXXXXXX` staging dirs (section 3.2.2) under the three
+/// candidate roots, as a set of paths: the L1 no-trace snapshot,
+/// scoped to the helper's only writable namespace, so machine
+/// activity outside it never counts as this flight's trace.
+fn bsh_snapshot() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    for root in ["/tmp", "/var/tmp", &format!("/run/user/{}", uid())] {
+        let Ok(rd) = fs::read_dir(root) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if name.as_os_str().as_bytes().starts_with(b".bsh.") && e.path().is_dir() {
+                set.insert(e.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    set
+}
 
 // ------------------------------------------------------------------
 // the case ledger (the probe prints one row per case; the test fails
@@ -101,34 +234,69 @@ fn render_helper_line(n: u64, debug: bool) -> String {
 
 #[test]
 fn bootstrap_sandbox_and_audit() {
+    let n = fs::metadata(common::binary()).expect("artifact metadata").len();
+    sweep_bsh_residue(n);
     let mut rows = Rows::new();
     let lane = fake_lane();
 
     // --- L1: the baseline session (default path — the zero-trace run) ---
-    let snap_pre = fs_snapshot();
+    let snap_pre = bsh_snapshot();
     let t0 = now_wall();
     let mut m = start_master(
         Some(&lane),
         &[common::binary().to_string()],
         &[],
         "fakevm",
-        &["bash", "-c", "echo L1; sleep 8; exit 7"],
+        &["bash", "-c", "echo L1; sleep 1; exit 7"],
         &[],
         None,
         false,
     );
-    // one flight: the `sleep 8` keeps the remote alive long enough to
+    // one flight: the `sleep 1` keeps the remote alive long enough to
     // be observable under /proc mid-session
     let got = wait_remote_ready(m.pid(), b"qrsh\0-s\0", s(40.0));
-    let (rc, out, _err) = harvest(&mut m, s(45.0)).expect("L1: the session regressed to a hang");
+    let (rc, out, err) = harvest(&mut m, s(45.0)).expect("L1: the session regressed to a hang");
     let t1 = now_wall();
-    let snap_post = fs_snapshot();
-    let diff = snap_pre.symmetric_difference(&snap_post).count();
+    // persistence + flight window: a concurrent run's helper dir
+    // (mktemp -> rmdir, milliseconds) can straddle exactly one
+    // snapshot, and its tamper residue (the short-N flight leaves
+    // `.bsh.X/b` by design) is born ~5 s into that run — outside
+    // this flight's own window.  Only an entry present in BOTH the
+    // settle (t1 + 1 s) and the final (t1 + 3.5 s) snapshots, absent
+    // at entry, AND created during this flight ([t0, t1]) counts as
+    // this flight's trace
+    let now = std::time::Instant::now();
+    let settle_at = now + s(1.0);
+    let final_at = now + s(3.5);
+    std::thread::sleep(settle_at - now);
+    let snap_settle = bsh_snapshot();
+    std::thread::sleep(final_at - settle_at);
+    let snap_final = bsh_snapshot();
+    let mut diff = 0;
+    for p in snap_settle.intersection(&snap_final) {
+        if snap_pre.contains(p) {
+            continue;
+        }
+        let created = fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|age| age.as_secs_f64());
+        if created.map_or(true, |c| !(t0..=t1).contains(&c)) {
+            continue;
+        }
+        diff += 1;
+    }
     rows.add("L1 snapshot-diff-empty", diff == 0, format!("delta={diff}"));
     rows.add(
         "L1 status-7-fidelity + stream-0",
         rc == 7 && out.windows(3).any(|w| w == b"L1\n"),
-        format!("rc={rc} out={:?}", &out[..out.len().min(40)]),
+        format!(
+            "rc={rc} out={:?} lane={} err={}",
+            &out[..out.len().min(40)],
+            lane.display(),
+            String::from_utf8_lossy(&err)
+        ),
     );
     let exe_ok = match &got {
         Some((_pid, exe)) => exe.as_deref().map_or(false, |e| e.ends_with(" (deleted)")),
@@ -150,13 +318,15 @@ fn bootstrap_sandbox_and_audit() {
         gone,
         format!("pid={:?}", got.as_ref().map(|(p, _)| *p)),
     );
-    // belt: if the flight had to be killed, its sleep child may
-    // survive — find it under its exact cmdline and stop it
-    let _ = scavenge_cmdline(b"bash\0-c\0echo L1; sleep 8; exit 7\0", libc::SIGTERM);
-
-    // journal windows are padded by +3 s on the tail (second-granularity
-    // clock); the default-window judgment is content-strict
-    std::thread::sleep(s(3.0));
+    // belt: if the flight had to be killed, its command child may
+    // survive — find it under its exact cmdline, scoped to this
+    // run's lane (a concurrent run's own child is its flight), and
+    // stop it
+    let _ = scavenge_cmdline(
+        b"bash\0-c\0echo L1; sleep 1; exit 7\0",
+        lane.as_os_str().as_bytes(),
+        libc::SIGTERM,
+    );
 
     // --- L2: lane-level short-N tamper — the length row must fire ---
     let (rc, out, err, _l2_t0, _l2_t1) = run_master(
@@ -171,14 +341,26 @@ fn bootstrap_sandbox_and_audit() {
     rows.add(
         "L2 short-file-length-126",
         rc == 126 && out.is_empty() && err.is_empty(),
-        format!("rc={rc} out={:?}", &out[..out.len().min(40)]),
+        format!(
+            "rc={rc} out={:?} lane={} err={}",
+            &out[..out.len().min(40)],
+            lane.display(),
+            String::from_utf8_lossy(&err)
+        ),
     );
+    // the tamper flight's residue is by design (the helper exits 126
+    // before its `rm`/`rmdir`); sweep it now, so it never reaches the
+    // next run's L1 window
+    sweep_bsh_residue(n);
 
     // --- L3: the frozen-line shape assertion (section 5.5 contract) ---
-    let n = fs::metadata(common::binary())
-        .expect("artifact metadata")
-        .len();
-    let cap = format!("/tmp/opencode_bsh_cap_{}.txt", std::process::id());
+    // this run's own scratch subdir under target/ (unique per run,
+    // outside the snapshot roots): the captured frozen line
+    let cap_dir = common::repo_root()
+        .join("target")
+        .join(format!("bsh-cap-{}", std::process::id()));
+    let _ = fs::create_dir_all(&cap_dir);
+    let cap = format!("{}/frozen-line.txt", cap_dir.to_str().expect("utf-8 path"));
     let _ = fs::remove_file(&cap);
     let (rc, _out, _err, l3_t0, l3_t1) = run_master(
         None,
@@ -191,6 +373,7 @@ fn bootstrap_sandbox_and_audit() {
     );
     let frozen = fs::read(&cap);
     let _ = fs::remove_file(&cap);
+    let _ = fs::remove_dir_all(&cap_dir);
     let expected = render_helper_line(n, true);
     match frozen {
         Err(e) => rows.add(
@@ -278,14 +461,22 @@ fn bootstrap_sandbox_and_audit() {
     }
 
     // --- section 5.5: the journal audit over the wall-time windows ---
-    let j_l1 = wait_journal_lines(
-        IDENT_REMOTE,
-        t0,
-        t1 + 3.0,
-        s(20.0),
-        Some("child exited, status 7"),
-        1,
-    );
+    // concurrent runs emit the identical default-path line set, so
+    // L1's wait is scoped to this run's remote pid (the `[pid]:` tag
+    // in every line); the unscoped wait only runs when the remote
+    // was never observed (the failure path)
+    let got_pid = got.as_ref().map(|(pid, _)| *pid);
+    let j_l1_raw = match got_pid {
+        Some(pid) => wait_journal_lines_for(
+            pid,
+            IDENT_REMOTE,
+            t0,
+            t1 + 3.0,
+            s(20.0),
+            "child exited, status 7",
+        ),
+        None => wait_journal_lines(IDENT_REMOTE, t0, t1 + 3.0, s(20.0), Some("child exited, status 7"), 1),
+    };
     let j_l3 = wait_journal_lines(
         IDENT_REMOTE,
         l3_t0,
@@ -294,18 +485,14 @@ fn bootstrap_sandbox_and_audit() {
         Some("child exited"),
         1,
     );
-    let j_l1 = match (&j_l1, &got) {
-        (Some(lines), Some((pid, _))) => {
-            // strict identities pierce the wall-clock padding: judge
-            // the window on L1's own lines only
-            Some(
-                lines
-                    .iter()
-                    .filter(|l| l.contains(&format!("[{pid}]:")))
-                    .cloned()
-                    .collect(),
-            )
-        }
+    let j_l1 = match (&j_l1_raw, got_pid) {
+        (Some(lines), Some(pid)) => Some(
+            lines
+                .iter()
+                .filter(|l| l.contains(&format!("[{pid}]:")))
+                .cloned()
+                .collect(),
+        ),
         (cur, _) => cur.clone(),
     };
     if j_l1.is_none() || j_l3.is_none() {
@@ -330,7 +517,7 @@ fn bootstrap_sandbox_and_audit() {
         // carries the line set and nothing else — exactly the three
         // info lines
         let has = |frag: &str, lines: &[String]| lines.iter().any(|l| l.contains(frag));
-        let l1_word = r"bash -c 'echo L1; sleep 8; exit 7'";
+        let l1_word = r"bash -c 'echo L1; sleep 1; exit 7'";
         let default_set = j_l1.len() == 3
             && has("remote: Started with arguments: -s", &j_l1)
             && has(&format!("remote: Started {l1_word}"), &j_l1)
@@ -354,6 +541,13 @@ fn bootstrap_sandbox_and_audit() {
     }
 
     // --- section 5.5: process residue after all flights ---
+    // scoped to THIS run: a survivor must carry this run's fake lane
+    // in its environment (PATH — inherited from the master through
+    // the helper to the remote and the command), so another suite's
+    // live remote (its own lane) is not this run's residue.  The
+    // env survives the orphaning a killed master causes, so a true
+    // survivor is still caught.
+    let lane_mark = lane.as_os_str().as_bytes();
     let residue: Vec<u32> = std::fs::read_dir("/proc")
         .into_iter()
         .flatten()
@@ -367,7 +561,13 @@ fn bootstrap_sandbox_and_audit() {
                 b"qrsh\0-s\0-d\0",
                 b"bash\0-c\0echo should-not-run; exit 7\0",
             ];
-            pats.iter().any(|p| cl.as_slice() == *p).then_some(pid)
+            if !pats.iter().any(|p| cl.as_slice() == *p) {
+                return None;
+            }
+            let mine = std::fs::read(format!("/proc/{pid}/environ"))
+                .map(|env| env.windows(lane_mark.len()).any(|w| w == lane_mark))
+                .unwrap_or(false);
+            mine.then_some(pid)
         })
         .collect();
     rows.add(

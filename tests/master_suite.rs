@@ -12,11 +12,12 @@
 
 mod common;
 
+use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 use common::{
-    binary, fake_lane, harvest, kill_pid, run_master, s, scavenge_cmdline, start_master,
-    wait_proxy_chain,
+    binary, fake_lane, harvest, kill_pid, now_wall, run_master, s, scavenge_cmdline, start_master,
+    wait_journal_lines_for, wait_proxy_chain, IDENT_REMOTE,
 };
 
 fn lane() -> std::path::PathBuf {
@@ -27,7 +28,7 @@ fn lane() -> std::path::PathBuf {
 #[test]
 fn m1_status_42_fidelity() {
     let lane = lane();
-    let (rc, _out, _err, _t0, _t1) = run_master(
+    let (rc, _out, err, _t0, _t1) = run_master(
         None,
         Some(&lane),
         &[],
@@ -36,7 +37,13 @@ fn m1_status_42_fidelity() {
         &[],
         s(30.0),
     );
-    assert_eq!(rc, 42, "M1 status-42-fidelity");
+    assert_eq!(
+        rc,
+        42,
+        "M1 status-42-fidelity: lane={} err={}",
+        lane.display(),
+        String::from_utf8_lossy(&err)
+    );
 }
 
 /// M2: keyboard round-trip + Ctrl-D (stdin EOF -> close frame ->
@@ -54,13 +61,22 @@ fn m2_keyboard_ctrl_d() {
         Some(b"ping\n".as_slice()),
         false,
     );
-    let (rc, out, _err) = harvest(&mut m, s(30.0)).expect("M2: the session regressed to a hang");
+    let (rc, out, err) = harvest(&mut m, s(30.0)).expect("M2: the session regressed to a hang");
     assert!(
         out.windows(14).any(|w| w == b"answered-ping\n"),
-        "M2 keyboard+Ctrl-D: answered-ping on stream 0, out={:?}",
-        &out[..out.len().min(40)]
+        "M2 keyboard+Ctrl-D: answered-ping on stream 0, lane={} rc={rc} out={:?} err={}",
+        lane.display(),
+        &out[..out.len().min(40)],
+        String::from_utf8_lossy(&err)
     );
-    assert_eq!(rc, 0, "M2 keyboard+Ctrl-D");
+    assert_eq!(
+        rc,
+        0,
+        "M2 keyboard+Ctrl-D: lane={} out={:?} err={}",
+        lane.display(),
+        &out[..out.len().min(40)],
+        String::from_utf8_lossy(&err)
+    );
 }
 
 /// M3: proxy SIGKILL mid-session -> master returns 137 (shell
@@ -68,6 +84,7 @@ fn m2_keyboard_ctrl_d() {
 #[test]
 fn m3_proxy_kill_137() {
     let lane = lane();
+    let t0 = now_wall();
     let mut m = start_master(
         Some(&lane),
         &[binary().to_string()],
@@ -78,31 +95,66 @@ fn m3_proxy_kill_137() {
         None,
         true, // keep_stdin_open
     );
-    // remote alive => confirmation sent
+    // the chain being up proves the fork, not the confirmation: the
+    // remote writes its SpawnConfirmation only after fork + settle,
+    // and the pinned `Started <cmd>` line leaves after that frame
+    // (the remote's pinned order).  A kill that lands before the
+    // frame would settle 125 (the confirmation-phase EOF), not 137 —
+    // so the kill waits for this remote's own Started line, scoped
+    // by its pid (concurrent runs run the identical command)
     let proxy = match wait_proxy_chain(m.pid(), 2, s(10.0)) {
         Some(p) => p,
         None => {
-            let _ = harvest(&mut m, Duration::from_secs(15));
-            panic!("M3 proxy-kill-137: remote chain not up within 10 s");
+            let (rc, _out, err) =
+                harvest(&mut m, Duration::from_secs(15)).expect("M3: harvest regressed to a hang");
+            panic!(
+                "M3 proxy-kill-137: remote chain not up within 10 s (lane={} rc={rc} err={})",
+                lane.display(),
+                String::from_utf8_lossy(&err)
+            );
         }
     };
+    match wait_journal_lines_for(
+        proxy,
+        IDENT_REMOTE,
+        t0,
+        t0 + 30.0,
+        s(15.0),
+        "remote: Started bash -c 'sleep 300'",
+    ) {
+        Some(_) => {}
+        None => {
+            let (rc, _out, err) =
+                harvest(&mut m, Duration::from_secs(15)).expect("M3: harvest regressed to a hang");
+            panic!(
+                "M3 proxy-kill-137: the remote never confirmed within 15 s \
+                 (the journal is unreadable, or the confirmation never left; lane={} rc={rc} err={})",
+                lane.display(),
+                String::from_utf8_lossy(&err)
+            );
+        }
+    }
     kill_pid(proxy, libc::SIGKILL); // who crashed: the proxy itself
     let t0 = Instant::now();
-    let (rc, _out, _err) = harvest(&mut m, s(10.0)).expect("M3: the master did not return in 10 s");
+    let (rc, _out, err) = harvest(&mut m, s(10.0)).expect("M3: the master did not return in 10 s");
     let dt = t0.elapsed();
     assert!(
         rc == 137 && dt < s(2.0),
-        "M3 proxy-kill-137: rc={rc} dt={dt:?}"
+        "M3 proxy-kill-137: lane={} rc={rc} dt={dt:?} err={}",
+        lane.display(),
+        String::from_utf8_lossy(&err)
     );
-    // orphan per spec 9.2; tidy the local test artifact
-    let _ = scavenge_cmdline(b"sleep\0300\0", libc::SIGTERM);
+    // orphan per spec 9.2; tidy the local test artifact, scoped to
+    // this run's lane (a concurrent run's own level-3 sleep is the
+    // evidence its chain wait is watching for)
+    let _ = scavenge_cmdline(b"sleep\0300\0", lane.as_os_str().as_bytes(), libc::SIGTERM);
 }
 
 /// M4: refused domain -> 125 (ack-phase EOF semantics)
 #[test]
 fn m4_refused_domain_125() {
     let lane = lane();
-    let (rc, _out, _err, _t0, _t1) = run_master(
+    let (rc, _out, err, _t0, _t1) = run_master(
         None,
         Some(&lane),
         &[],
@@ -111,7 +163,21 @@ fn m4_refused_domain_125() {
         &[],
         s(30.0),
     );
-    assert_eq!(rc, 125, "M4 refused-domain-125");
+    assert_eq!(
+        rc,
+        125,
+        "M4 refused-domain-125: err={:?}",
+        String::from_utf8_lossy(&err)
+    );
+    // a spawn failure settles the same 125 (the channel dies before
+    // the proxy is born); only the proxy's own refusal is the pass
+    assert!(
+        !err.windows(13).any(|w| w == b"cannot launch"),
+        "M4 refused-domain-125: the 125 is a spawn failure, not the \
+         proxy's refusal: lane={} err={}",
+        lane.display(),
+        String::from_utf8_lossy(&err)
+    );
 }
 
 /// M5: SIGINT to the master is a LOCAL event (the signal removal,
@@ -122,6 +188,19 @@ fn m4_refused_domain_125() {
 /// had delivered it)
 #[test]
 fn m5_sigint_local() {
+    // hermetic premise: the master's default SIGINT disposition is a
+    // property of the process tree, not of the master — SIG_IGN
+    // survives exec, so a backgrounded launch (POSIX async lists
+    // ignore SIGINT/SIGQUIT) would reach it as an ignored signal:
+    // the kill discards it (SigPnd never shows it) and the deadline
+    // fires.  Reset the disposition in this process, the master's
+    // parent; the kernel allows resetting entry-ignored signals,
+    // only a non-interactive shell refuses
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = libc::SIG_DFL;
+        libc::sigaction(libc::SIGINT, &act, std::ptr::null_mut());
+    }
     let trap_cmd = "trap \"echo GOTIT >&2\" INT; while :; do sleep 0.1; done";
     let lane = lane();
     let mut m = start_master(
@@ -138,8 +217,13 @@ fn m5_sigint_local() {
     let _proxy = match wait_proxy_chain(m.pid(), 2, s(10.0)) {
         Some(p) => p,
         None => {
-            let _ = harvest(&mut m, Duration::from_secs(15));
-            panic!("M5 sigint-local: remote chain not up within 10 s");
+            let (rc, _out, err) =
+                harvest(&mut m, Duration::from_secs(15)).expect("M5: harvest regressed to a hang");
+            panic!(
+                "M5 sigint-local: remote chain not up within 10 s (lane={} rc={rc} err={})",
+                lane.display(),
+                String::from_utf8_lossy(&err)
+            );
         }
     };
     kill_pid(m.pid(), libc::SIGINT); // local event: default disposition
@@ -148,8 +232,12 @@ fn m5_sigint_local() {
     let (rc, _out, err) = harvest(&mut m, s(10.0)).expect("M5: the master did not return in 10 s");
     let dt = t0.elapsed();
     assert_eq!(
-        rc, 130,
-        "M5 sigint-local: the shell status must be 128+2 = 130, got {rc}"
+        rc,
+        130,
+        "M5 sigint-local: the shell status must be 128+2 = 130, got {rc} \
+         lane={} err={}",
+        lane.display(),
+        String::from_utf8_lossy(&err)
     );
     assert!(
         dt < s(2.0),
@@ -163,5 +251,5 @@ fn m5_sigint_local() {
     // the orphaned trap `bash` the channel-death left behind (spec 9.2);
     // tidy the local test artifact
     let trap_cmdline = format!("bash\0-c\0{trap_cmd}\0");
-    let _ = scavenge_cmdline(trap_cmdline.as_bytes(), libc::SIGTERM);
+    let _ = scavenge_cmdline(trap_cmdline.as_bytes(), lane.as_os_str().as_bytes(), libc::SIGTERM);
 }
