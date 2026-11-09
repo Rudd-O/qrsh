@@ -15,13 +15,19 @@ done, main spec §5.6).
   (`file`), 1.5 MiB size-budget check, build-log line. Use this, not bare
   `cargo build --release`, when producing the artifact.
 - `make test` — builds the release artifact, then `cargo test --release`.
-  Plain `cargo test` (debug) works for all local suites.
-- One suite / one case: `cargo test --test <suite> <name-filter>`. Suites:
-  `pattern_qa`, `remote_suite`, `master_suite`, `payload_fidelity`,
-  `bootstrap_suite`, `qubes_matrix`.
+  Plain `cargo test` (debug) works for all local suites but should not be
+  used since it is slower to compile (the `--release` version is built
+  most all the time).
 - `make test-qubes VM=<vm>` — the real Qubes matrix; the domain must be
   disposable or expendable (tests intentionally leave orphans in it).
   Without `QUBES_TEST_VM` it skips, never fails.
+- `make build-tests` — inspect issues not found by simply `make build`
+  because they appear only during test compilation.
+- `make clippy` — inspect issues found by clippy.  Clippy needs to be
+  silent to consider the work done.
+- One test suite / one case: `cargo test --test <suite> <name-filter>`.
+  Suites: `pattern_qa`, `remote_suite`, `master_suite`, `payload_fidelity`,
+  `bootstrap_suite`, `qubes_matrix`.
 - `make dist` / `srpm` / `rpm` — Fedora mock build inputs (Jenkinsfile →
   `genericFedoraRPMPipeline`); the distro version is read from `qrsh.spec`,
   keep it in sync with `Cargo.toml`.
