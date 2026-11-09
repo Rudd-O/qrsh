@@ -172,7 +172,7 @@ pub fn send_frame(fd: RawFd, stream: u16, active: bool, payload: &[u8]) -> Resul
 fn read_expected_frame_code(fd: RawFd, expected: ControlFrameCode) -> Result<(), FrameReadError> {
     let mut cmd_code = [0u8; 1];
     match procx::read_some(fd, &mut cmd_code) {
-        Err(e) => Err(FrameReadError::EIO(e)),
+        Err(e) => Err(FrameReadError::Eio(e)),
         Ok(0) => Err(FrameReadError::IncompleteHeaderRead { read: 0 }),
         Ok(_) => {
             match cmd_code[0].try_into() {
@@ -218,7 +218,7 @@ fn read_frame_size(fd: RawFd) -> Result<usize, FrameReadError> {
             }
             Ok(m) => got += m,
             Err(e) => {
-                return Err(FrameReadError::EIO(e));
+                return Err(FrameReadError::Eio(e));
             }
         }
     }
@@ -239,7 +239,7 @@ fn read_frame_data(fd: RawFd, n: usize) -> Result<Vec<u8>, FrameReadError> {
             }
             Ok(m) => filled += m,
             Err(e) => {
-                return Err(FrameReadError::EIO(e));
+                return Err(FrameReadError::Eio(e));
             }
         }
     }
@@ -249,7 +249,7 @@ fn read_frame_data(fd: RawFd, n: usize) -> Result<Vec<u8>, FrameReadError> {
 #[derive(Debug)]
 pub(crate) enum FrameReadError {
     /// The channel returned an OS error while the frame was in flight.
-    EIO(i32),
+    Eio(i32),
     /// The channel carried a control frame other than the position's
     /// expected one — reported before the read consumed anything
     /// past the code byte.
@@ -273,7 +273,7 @@ pub(crate) enum FrameReadError {
 impl fmt::Display for FrameReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EIO(e) => write!(f, "I/O error {}", e),
+            Self::Eio(e) => write!(f, "I/O error {}", e),
             Self::IncompleteHeaderRead { read } => write!(
                 f,
                 "only read {} bytes instead of 4 for the control frame header",
@@ -366,7 +366,7 @@ where
     let right = u8::from(B::code());
     let mut code = [0u8; 1];
     match procx::read_some(fd, &mut code) {
-        Err(e) => Err(FrameReadError::EIO(e)),
+        Err(e) => Err(FrameReadError::Eio(e)),
         Ok(0) => Err(FrameReadError::IncompleteHeaderRead { read: 0 }),
         Ok(_) => {
             if code[0] == left {
