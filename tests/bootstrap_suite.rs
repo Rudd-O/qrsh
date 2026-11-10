@@ -30,7 +30,7 @@
 //!       and the session ends with exactly the default-path journal
 //!       set over its own window
 //!   L2  lane-level short-N tamper (BSH_FAKE_TAMPER=short-n): the
-//!       length row must fire — 126, empty out/err
+//!       length row must fire — 125, empty out/err
 //!   L3  the frozen-line shape assertion (section 5.5): BSH_FAKE_CAPTURE
 //!       records the helper's consumed logical line; byte-exact vs a
 //!       harness re-render of the wire spec section 3.2.2 template
@@ -91,7 +91,7 @@ fn open_paths() -> std::collections::HashSet<String> {
 /// deletions: a concurrent tamper flight's dir is holderless for the
 /// milliseconds between its length check and its `exec 3<`, and
 /// sweeping it would break that flight's exec (its rc would settle
-/// 1, not 126).
+/// 1, not 125).
 fn helper_in_flight() -> bool {
     let mark = b"bootstrap failed: length";
     let Ok(entry) = fs::read_dir("/proc") else {
@@ -215,7 +215,7 @@ impl Rows {
 // `head` length and the staged-length check); the command does not
 // appear on the line at all (wire spec section 3.2.2 — the tail is ` sh [-d]`,
 // nothing else).
-const TEMPLATE_BODY: &str = r#"d=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; head -c "<N>" >"$d/b" || { printf "\000\176\000\000\000\031""bootstrap failed: payload"; exit 126; }; chmod 700 "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "<N>" ] || { printf "\000\176\000\000\000\030""bootstrap failed: length"; exit 126; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; rmdir "$d" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; exec -a "qrsh" /proc/self/fd/3 -s "$@""#;
+const TEMPLATE_BODY: &str = r#"d=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; head -c "<N>" >"$d/b" || { printf "\000\175\000\000\000\031""bootstrap failed: payload"; exit 125; }; chmod 700 "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "<N>" ] || { printf "\000\175\000\000\000\030""bootstrap failed: length"; exit 125; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; rmdir "$d" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; exec -a "qrsh" /proc/self/fd/3 -s "$@""#;
 
 /// Re-render the expected helper line, harness-style: one template
 /// constant + N + the -d flag (section 5.5 L3).
@@ -339,8 +339,8 @@ fn bootstrap_sandbox_and_audit() {
         s(60.0),
     );
     rows.add(
-        "L2 short-file-length-126",
-        rc == 126 && out.is_empty() && err.is_empty(),
+        "L2 short-file-length-125",
+        rc == 125 && out.is_empty() && err.is_empty(),
         format!(
             "rc={rc} out={:?} lane={} err={}",
             &out[..out.len().min(40)],
@@ -348,7 +348,7 @@ fn bootstrap_sandbox_and_audit() {
             String::from_utf8_lossy(&err)
         ),
     );
-    // the tamper flight's residue is by design (the helper exits 126
+    // the tamper flight's residue is by design (the helper exits 125
     // before its `rm`/`rmdir`); sweep it now, so it never reaches the
     // next run's L1 window
     sweep_bsh_residue(n);

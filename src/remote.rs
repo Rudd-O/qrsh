@@ -117,7 +117,7 @@ impl<'a> Protocol for Start<'a> {
             Ok(d) => d,
             Err(_) => {
                 eprintln!("qrsh: remote: usage: qrsh -s [-d]");
-                return Err(Outcome::Code(1));
+                return Err(Outcome::Code(124));
             }
         };
         log::set_debug(debug);
@@ -266,7 +266,7 @@ impl Protocol for Spawn {
                     // the confirmation lane is dead (masterside gone):
                     // the session cannot run
                     log::remote_error("the confirmation channel died before the session");
-                    return Err(Outcome::Code(1));
+                    return Err(Outcome::Code(124));
                 }
                 log::remote_debug("Sent confirmation on channel 1: 0 (clean)");
                 Ok(Session {
@@ -416,8 +416,8 @@ impl Session {
                     }
                     // the defensive disagreement arm: the death byte
                     // and the status must agree; a disagreement is a
-                    // defensive 1 (re-recorded, unreachable)
-                    None => Outcome::Code(1),
+                    // defensive 124 (re-recorded, unreachable)
+                    None => Outcome::Code(124),
                 };
             }
 
@@ -429,7 +429,7 @@ impl Session {
                         // P6: channel EOF — the child's subtree is
                         // orphaned; no `killpg` (section 4.6)
                         log::remote_error("channel closed, child still alive");
-                        return Outcome::Code(1);
+                        return Outcome::Code(124);
                     }
                     Ok(n) => {
                         acc.extend(&scratch[..n]);
@@ -513,27 +513,27 @@ fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
         Ok(p) => p,
         Err(e) => {
             return Boot::Failed {
-                code: 126,
+                code: 125,
                 msg: format!("cannot spawn {nice}: {}", procx::strerror(e)),
-                process_exit: 1,
+                process_exit: 124,
             };
         }
     };
     let spawn_plumbed = procx::set_cloexec(err_w).is_ok() && procx::set_nonblock(err_r).is_ok();
     if !spawn_plumbed {
         return Boot::Failed {
-            code: 126,
+            code: 125,
             msg: format!("cannot spawn {nice}: composing the child failed"),
-            process_exit: 1,
+            process_exit: 124,
         };
     }
     let (ks_r, ks_w) = match procx::pipe() {
         Ok(p) => p,
         Err(e) => {
             return Boot::Failed {
-                code: 126,
+                code: 125,
                 msg: format!("cannot spawn {nice}: {}", procx::strerror(e)),
-                process_exit: 1,
+                process_exit: 124,
             };
         }
     };
@@ -541,9 +541,9 @@ fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
         Ok(p) => p,
         Err(e) => {
             return Boot::Failed {
-                code: 126,
+                code: 125,
                 msg: format!("cannot spawn {nice}: {}", procx::strerror(e)),
-                process_exit: 1,
+                process_exit: 124,
             };
         }
     };
@@ -551,9 +551,9 @@ fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
         Ok(p) => p,
         Err(e) => {
             return Boot::Failed {
-                code: 126,
+                code: 125,
                 msg: format!("cannot spawn {nice}: {}", procx::strerror(e)),
-                process_exit: 1,
+                process_exit: 124,
             };
         }
     };
@@ -582,9 +582,9 @@ fn boot_child(cmd: &[OsString], chld_rd: RawFd) -> Boot {
             settle_boot(nice, chld_rd, err_r, pid, ks_w, co_r, ce_r)
         }
         Err(e) => Boot::Failed {
-            code: 126,
+            code: 125,
             msg: format!("cannot spawn {nice}: {}", procx::strerror(e)),
-            process_exit: 1,
+            process_exit: 124,
         },
     }
 }
@@ -642,7 +642,7 @@ fn child_exec(cmd: &[OsString], err_w: RawFd, ks_r: RawFd, co_w: RawFd, ce_w: Ra
 /// invariant 3: the byte is the whole report) — then `_exit` with
 /// the matching code.  The class: `1` = `{ENOENT, EACCES,
 /// ENOEXEC}` (not-found/permission) → 127; `2` = every other errno
-/// (the catch-all) → 126.  The `_exit` code matches the
+/// (the catch-all) → 125.  The `_exit` code matches the
 /// confirmation the parent will send; the parent ignores it either
 /// way.
 fn report_exec_failure(errno: i32, err_w: RawFd) -> ! {
@@ -652,7 +652,7 @@ fn report_exec_failure(errno: i32, err_w: RawFd) -> ! {
         2
     };
     let _ = procx::write_all(err_w, &[byte as u8]);
-    procx::die(if byte == 1 { 127 } else { 126 });
+    procx::die(if byte == 1 { 127 } else { 125 });
 }
 
 /// The parent's half of the spawn (section 4.4.4): settle how the
@@ -665,15 +665,15 @@ fn report_exec_failure(errno: i32, err_w: RawFd) -> ! {
 ///   * `err_r` EOF (the `CLOEXEC` write end closed itself at the
 ///     successful `exec`) ⇒ clean: `Spawned`, the caller confirms `0`;
 ///   * `err_r` byte `1`/`2` (the child's classified report) ⇒
-///     confirmation 127/126, `process_exit = 0` (the confirmation
+///     confirmation 127/125, `process_exit = 0` (the confirmation
 ///     carries the code; the process exits 0);
 ///   * the death byte first (the child lost the race) ⇒ one
 ///     non-blocking drain of `err_r`: a byte present is the same
 ///     confirmation as above; an EOF means the `exec` had already
 ///     completed before the death, so `Spawned` (the session loop reaps
 ///     the child and reports its real status); any other
-///     byte settles the 126 `child died before exec` with
-///     `process_exit = 1` (the err-lane phase of section 4.4.4).
+///     byte settles the 125 `child died before exec` with
+///     `process_exit = 124` (the err-lane phase of section 4.4.4).
 fn settle_boot(
     nice: String,
     chld_rd: RawFd,
@@ -707,7 +707,7 @@ fn settle_boot(
                 }
                 ErrLaneRead::Byte(2) => {
                     return Boot::Failed {
-                        code: 126,
+                        code: 125,
                         msg: format!("cannot execute {nice}: exec failed"),
                         process_exit: 0,
                     };
@@ -718,9 +718,9 @@ fn settle_boot(
                 // it the way it settles a death without a byte
                 ErrLaneRead::Byte(_) => {
                     return Boot::Failed {
-                        code: 126,
+                        code: 125,
                         msg: "child died before exec".to_owned(),
-                        process_exit: 1,
+                        process_exit: 124,
                     };
                 }
             }
@@ -740,7 +740,7 @@ fn settle_boot(
                 }
                 ErrLaneRead::Byte(2) => {
                     return Boot::Failed {
-                        code: 126,
+                        code: 125,
                         msg: format!("cannot execute {nice}: exec failed"),
                         process_exit: 0,
                     };
@@ -760,9 +760,9 @@ fn settle_boot(
                 }
                 ErrLaneRead::Byte(_) => {
                     return Boot::Failed {
-                        code: 126,
+                        code: 125,
                         msg: "child died before exec".to_owned(),
-                        process_exit: 1,
+                        process_exit: 124,
                     };
                 }
                 ErrLaneRead::Again | ErrLaneRead::Fault => continue,

@@ -65,7 +65,7 @@ use crate::sigpipe;
 /// (plus `-d`) itself.  `$EUID` stays literal: it is bash's own
 /// variable (wire spec section 3.2.1 "no `id` fork"), expanded by the bash that
 /// runs the script on the called VM.
-const HELPER_BODY: &str = r#"d=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; head -c "<N>" >"$d/b" || { printf "\000\176\000\000\000\031""bootstrap failed: payload"; exit 126; }; chmod 700 "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "<N>" ] || { printf "\000\176\000\000\000\030""bootstrap failed: length"; exit 126; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; rmdir "$d" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; exec -a "qrsh" /proc/self/fd/3 -s "$@""#;
+const HELPER_BODY: &str = r#"d=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; head -c "<N>" >"$d/b" || { printf "\000\175\000\000\000\031""bootstrap failed: payload"; exit 125; }; chmod 700 "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "<N>" ] || { printf "\000\175\000\000\000\030""bootstrap failed: length"; exit 125; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; rmdir "$d" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; exec -a "qrsh" /proc/self/fd/3 -s "$@""#;
 
 /// wire spec §3.2.2 generation: substitute `N` and wrap the body in
 /// the canonical single line `exec bash -c '<script>' sh [-d]` (the
@@ -236,7 +236,7 @@ impl<'a> Protocol for Start<'a> {
             Ok(p) => p,
             Err(ParseError::Usage) => {
                 eprintln!("qrsh: master: usage: qrsh [-d] [--exe <path>] <vm> <cmd...>");
-                return Err(Outcome::Code(1));
+                return Err(Outcome::Code(124));
             }
         };
 
@@ -285,7 +285,7 @@ impl Protocol for ReadyForConnection {
             Ok(fd) => fd,
             Err(e) => {
                 log::master_error(&format!("cannot dup stderr: {}", procx::strerror(e)));
-                return Err(Outcome::Code(1));
+                return Err(Outcome::Code(124));
             }
         };
 
@@ -556,7 +556,7 @@ impl Protocol for Handshake {
         // write's.
 
         // step b: the readiness read, before the command frame is
-        // published.  A genuine EIO keeps its own line (code 1,
+        // published.  A genuine EIO keeps its own line (code 124,
         // mirroring `AwaitSpawn`).  The two channel-fault classes
         // settle by the proxy-death report (section 4.3.4 item 3):
         // EOF — the channel closed; the refused-request race can land
@@ -573,7 +573,7 @@ impl Protocol for Handshake {
                     "while receiving the readiness frame: {}",
                     procx::strerror(e)
                 ));
-                return Err(Outcome::Code(1));
+                return Err(Outcome::Code(124));
             }
             Err(frame::FrameReadError::IncompleteHeaderRead { .. }) => {
                 return Err(proxy_death_report(
@@ -630,7 +630,7 @@ impl Protocol for Handshake {
                     "while receiving the exec reply: {}",
                     procx::strerror(e)
                 ));
-                return Err(Outcome::Code(1));
+                return Err(Outcome::Code(124));
             }
             Err(frame::FrameReadError::IncompleteHeaderRead { .. }) => {
                 return Err(proxy_death_report(
@@ -717,7 +717,7 @@ impl Protocol for AwaitSpawn {
                             "confirmation read failed: {}",
                             procx::strerror(e)
                         ));
-                        return Err(Outcome::Code(1));
+                        return Err(Outcome::Code(124));
                     }
                     Err(_) => {
                         // EOF before the frame completed: the wire spec §3.4
@@ -860,7 +860,7 @@ impl Session {
                         // status — the qrexec-client-vm convention
                         return proxy_exit_closeout(st);
                     }
-                    None => return Outcome::Code(1),
+                    None => return Outcome::Code(124),
                 }
             }
 
@@ -1060,7 +1060,7 @@ mod tests {
         );
     }
 
-    const GOLDEN_NO_D: &str = r#"exec bash -c 'd=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; head -c "1048576" >"$d/b" || { printf "\000\176\000\000\000\031""bootstrap failed: payload"; exit 126; }; chmod 700 "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "1048576" ] || { printf "\000\176\000\000\000\030""bootstrap failed: length"; exit 126; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; rmdir "$d" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; exec -a "qrsh" /proc/self/fd/3 -s "$@"' sh"#;
+    const GOLDEN_NO_D: &str = r#"exec bash -c 'd=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; head -c "1048576" >"$d/b" || { printf "\000\175\000\000\000\031""bootstrap failed: payload"; exit 125; }; chmod 700 "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "1048576" ] || { printf "\000\175\000\000\000\030""bootstrap failed: length"; exit 125; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; rmdir "$d" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; exec -a "qrsh" /proc/self/fd/3 -s "$@"' sh"#;
 
     #[test]
     fn parse_forms() {
@@ -1129,11 +1129,11 @@ mod tests {
     fn scrape_confirmation_roads() {
         let msg = b"bootstrap failed: length";
         let (rd, wr) = procx::pipe().unwrap();
-        procx::write_all(wr, &conf_wire(126, msg)).unwrap();
+        procx::write_all(wr, &conf_wire(125, msg)).unwrap();
         procx::close(wr);
         assert_eq!(
             scrape_confirmation(rd, &mut [0u8; 8]),
-            Some((126, msg.to_vec()))
+            Some((125, msg.to_vec()))
         );
         procx::close(rd);
 

@@ -40,7 +40,8 @@
 //! wire spec section 3.3);
 //! the argv is unchanged from the real proxy (`<vm>
 //! qubes.VMShell`); `<vm>` starting with "refuse" refuses — stderr
-//! 'Request refused', exit 125 (the M4 class).
+//! 'Request refused', exit 126 (the M4 class — the real proxy's
+//! permission-denied status, which the master carries through).
 
 use std::io::ErrorKind;
 
@@ -125,7 +126,7 @@ fn main() {
     }
     if vm.starts_with("refuse") {
         eprint!("Request refused\n");
-        std::process::exit(125);
+        std::process::exit(126);
     }
     // the section 5.5 hooks: capture the frozen line and apply the
     // lane-level tamper, both AFTER the line is off stdin and BEFORE

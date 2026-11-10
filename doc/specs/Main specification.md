@@ -31,7 +31,8 @@ in both directions (§4.3.7 P16, §4.4.6 P7/P8). Signals are an entirely
 *local* event on the calling side, as with `ssh -T`: no signal crosses
 the channel (§4.6).
 The session's exit status is what the called program's status is, by the
-shell conventions stated in section 3.7.
+shell conventions specified in `Exit codes.md` (summarized in the wire
+spec's §3.7).
 
 One binary serves both sides of a session. The master role is launched by
 the user; the remote role never sees a user invocation on its own — it is
@@ -57,11 +58,11 @@ qrexec-client-vm <vm> qubes.VMShell      ── channel ──   qrsh -s [-d]
 * **Master:** `qrsh [-d] [--exe <path>] <vm> <cmd...>` — flags are
   optional and order-insensitive; the first non-flag token is the VM name;
   the rest are the remote command (at least one argument required;
-  otherwise a usage line and exit 1). `--exe <path>` names an alternative
+  otherwise a usage line and exit 124). `--exe <path>` names an alternative
   artifact source (§4.3.2) and is a probe-only override.
 * **Remote (pinned probe face):** `qrsh -s [-d]` — **no trailing tokens at
   all**. The session command rides the channel (§3.3), never the argv.
-  Anything else is a usage error (one line to stderr, exit 1). This face
+  Anything else is a usage error (one line to stderr, exit 124). This face
   is a *pinned contract*: the local test suites launch it verbatim and
   speak the command handshake on their own pipes, so no bootstrap is ever
   in the local test path.
@@ -222,7 +223,7 @@ stdio inherited). One byte-stream, three phases on it, in order:
    `SpawnConfirmation` frame (the clean report) and the parent enters
    the loop. Exec failure ⇒ the parent (the remote role's only
    spawn-report writer) sends the `SpawnFault` frame — code
-   `127`/`126` with a message; its payload (the `u16` BE report code +
+   `127`/`125` with a message; its payload (the `u16` BE report code +
    message) is the §3.4 shape. The master consumes the spawn report
    all-or-nothing, with the TTY still out of the read
    list (§4.3.5): clean starts the session; fault ends it with that
@@ -314,7 +315,7 @@ reset at the top of every iteration (P10/P12 semantics).
 | P3 | child stderr ready, data | remote | P1 with stream 1. |
 | P4 | child stderr ready, EOF | remote | P2 with stream 1. |
 | P5 | **child death** (byte in the death pipe) | remote | drain the wake byte(s); `waitpid(WNOHANG)` — the *sole* reaping site the remote holds; log the status; **return the child's status** out of the loop. Abandon, don't drain (D1): no drain window, and the grand-children are **not killed** (no `killpg`, §4.6): they EPIPE at their next write, or, staying quiet, linger — the accepted case. |
-| P6 | channel EOF while the child is alive | remote | log; **return 1**. The child and its subtree are orphaned (no `killpg`, §4.6); after the channel's read ends die, they EPIPE at their next write. |
+| P6 | channel EOF while the child is alive | remote | log; **return 124**. The child and its subtree are orphaned (no `killpg`, §4.6); after the channel's read ends die, they EPIPE at their next write. |
 | P7 | close frame `n=0` (peer) arrives | remote | `close()` the child stdin; drop sink 0. Later `n=0` frames (or data after close) are dropped, never errors. |
 | P8 | close frame `n=1` arrives | remote | no-op — the remote holds no stream-1 sink; later `n=1` frames dropped. |
 | P9 | `EPIPE` writing the child stdin | remote | debug-log; `close()` the sink; drop it; **continue**. The death wake arrives (no later than) the next `poll` and ends the session; never fatal. |
@@ -420,7 +421,7 @@ ellipsized at 80 characters — **display only, never load-bearing**.
 `qrsh [-d] [--exe <path>] <vm> <cmd...>`. Flags scan until the first
 non-flag token; `--exe` consumes its path (a missing path is a usage
 error); the rest are the VM name and the command — with **at least one
-command argument** required (empty ⇒ usage line, exit 1). The VM name and
+command argument** required (empty ⇒ usage line, exit 124). The VM name and
 the command arguments are **raw bytes** (arbitrary argv is legal; no
 UTF-8 check: overlong or awkward tokens are the kernel's to judge at
 `execve()` time, not the wire's). Usage line:
@@ -445,7 +446,7 @@ child**:
 
 1. `dup(2)` keeps a saved stderr — the stream-#1 output sink — with the
    original stderr untouched; its failure is `cannot dup stderr:
-   <errno>`, **exit 1**.
+   <errno>`, **exit 124**.
 2. The SIGCHLD death pipe is wired **before the fork** (D2/D4: the
    handler is installed before the spawn, so a child that dies at exec
    still wakes the loop).
@@ -554,7 +555,7 @@ ever occurs in the list; no polling of the child, no timeout:
     **return 125**.
 
 A read fault (neither EOF nor data) on the lane is the defensive class:
-log `confirmation read failed: <errno>` and **return 1**.
+log `confirmation read failed: <errno>` and **return 124**.
 
 #### 4.3.6 Signal handling (local only)
 
@@ -606,7 +607,7 @@ branch order: (1) channel demux → (2) proxy death → (3) keyboard   (D3)
   a status → the session ends with **the proxy's status** (the
   convention: it exits with the remote session's status) — logged as
   `proxy exit status <n> (== remote session status)`; no status (the
-  death byte and the status must agree) → the defensive **1**.
+  death byte and the status must agree) → the defensive **124**.
 * **(3) keyboard → stream-0 frames (P12/P13).** The read runs **only on
   a poll-ready TTY** (an unguarded read would block inside the loop and
   starve the channel-EOF and death wakes). Data → one stream-0 data
@@ -660,7 +661,7 @@ channel as plain `0`/`1`.
 
 Parse: `qrsh -s [-d]` — exactly one token, `-s`, or two, `-s -d`;
 anything else is a usage error (one line to stderr,
-`qrsh: remote: usage: qrsh -s [-d]`, exit 1 — under the real service
+`qrsh: remote: usage: qrsh -s [-d]`, exit 124 — under the real service
 launch the line lands on the caller's terminal, outside the frame lane).
 The process display name is set first (§4.2); debug logging is off by
 default and opens under `-d`; then — **before the command handshake, so
@@ -718,7 +719,7 @@ Sequence:
    from birth (the err-lane phase's death-wake branch must be able to drain it
    without blocking — a signal-death child writes nothing). Pipe
    construction or flag-plumbing failure ⇒ the boot-failure report
-   class (a `SpawnFault` code `126`, message
+   class (a `SpawnFault` code `125`, message
    `cannot spawn <cmd>: <detail>`).
 2. **Three session pipes** — child stdin, child stdout, child stderr.
 3. **`fork()`**:
@@ -737,7 +738,7 @@ Sequence:
      `execvp` with the handshake's decoded bytes. On exec failure with
      errno `E`, the child writes **one classified byte** on the err
      lane — `1` for `{ENOENT, EACCES, ENOEXEC}`, `2` for any other
-     errno — and `_exit`s (127 for byte 1, 126 for byte 2; the byte is
+     errno — and `_exit`s (127 for byte 1, 125 for byte 2; the byte is
      the whole report, the parent formats the message).
    * **parent side**: closes the child-side ends — and **its own copy
      of the err lane's write end** (its closing, here, and at the
@@ -746,7 +747,7 @@ Sequence:
      of the only clean outcome); one **defensive non-blocking
      `waitpid`** right after spawn (an instant exec failure must not
      make anything wait on a quiet pipe forever); a `fork()` failure
-     itself ⇒ the same boot-failure report class (process exit 1,
+     itself ⇒ the same boot-failure report class (process exit 124,
      §4.4.4); then the err-lane phase.
 
 #### 4.4.4 The err-lane phase
@@ -761,8 +762,8 @@ which bounds the phase by construction (D2-compliant):
 |---|---|
 | **EOF** | clean: the err lane is closed, so the exec had completed (or the child died before exec without writing a byte — indistinguishable, and settled the same way). Close the lane; **the clean report** (the no-payload `SpawnConfirmation`, §3.4); enter the session loop, which reaps the child and reports its real status if it is already dead. |
 | **byte `1`** | classified "cannot execute": the report **127** — a `SpawnFault` with the code and the message `cannot execute <cmd>: no such file or directory`; **the report carries the code — the remote process exits 0**. |
-| **byte `2`** | same class: the report **126**, message `cannot execute <cmd>: exec failed`; process exit 0. |
-| **any other byte** | corrupt-lane-byte class: the report **126**, message `child died before exec`; process exit **1** (as with the pre-fork pipe/wiring/fork failures of §4.4.3 — the boot failures that exit nonzero). |
+| **byte `2`** | same class: the report **125**, message `cannot execute <cmd>: exec failed`; process exit 0. |
+| **any other byte** | corrupt-lane-byte class: the report **125**, message `child died before exec`; process exit **1** (as with the pre-fork pipe/wiring/fork failures of §4.4.3 — the boot failures that exit nonzero). |
 | EAGAIN / read fault | re-poll — the lane is momentarily empty (or the read errored); the settling event is still coming, and it may be the death wake. |
 
 Branch order on each wake: the err-lane read is judged **first**; the
@@ -777,7 +778,7 @@ the failure path (it communicates via the err lane and then `_exit`s),
 and on the successful exec the child's only fds are the three pipes.
 
 The spawn-failure resolution, on the wire, is: the fault report (a
-`SpawnFault`, code `126`/`127` + message) on the channel, an error
+`SpawnFault`, code `125`/`127` + message) on the channel, an error
 line in the role's log, then the remote process exits —
 classified-byte rows with `0`, the corrupt-lane-byte row and the
 pre-fork pipe/wiring/fork failures of §4.4.3 with `1` — and the master
@@ -832,13 +833,13 @@ branch order: (1) child stdout → (2) child stderr → (3) child death
     signalled status** (it converts to `128 + sig` at the status point,
     §4.7);
   * no status (the death byte and the status must agree) → the
-    defensive **1**.
+    defensive **124**.
 
   Abandonment: no drain, no drain-then-break, no signal to the subtree —
   the grand-children are orphaned (no `killpg`, §4.6).
 * **(4) channel input** — last: any keystroke in the fatal wake is never
   framed (the same-wake invariant, D3). `0` (EOF) → **P6**: log
-  `channel closed, child still alive`; **return 1** — the child's
+  `channel closed, child still alive`; **return 124** — the child's
   subtree is orphaned, never killed. Data → feed the frame accumulator
   and, per whole frame:
   * **close frame `n=0`** (P7): close the child stdin **once**;
@@ -874,8 +875,8 @@ branch order: (1) child stdout → (2) child stderr → (3) child death
    | Child failure | Report code | Message | Process exit |
    |---|---|---|---|
    | `ENOENT`, `EACCES`, `ENOEXEC` from `execve` | **127** | `cannot execute <cmd>: no such file or directory` | 0 |
-   | any other errno from `execve` (incl. `E2BIG`) | **126** | `cannot execute <cmd>: exec failed` | 0 |
-   | a non-`{1,2}` byte at either err-lane read (corrupt lane) | **126** | `child died before exec` | **1** |
+   | any other errno from `execve` (incl. `E2BIG`) | **125** | `cannot execute <cmd>: exec failed` | 0 |
+   | a non-`{1,2}` byte at either err-lane read (corrupt lane) | **125** | `child died before exec` | **1** |
 
    `<cmd>` is the command list in the display form of §4.1 (quote-safe,
    ellipsized). A child that *died* without writing a byte leaves the
@@ -923,17 +924,20 @@ branch order: (1) child stdout → (2) child stderr → (3) child death
 
 ### 4.7 Status conversion (one point, structural)
 
-Every terminal status of the program is converted **exactly once**, at
-the single status point, before `exit`:
+Every terminal status of the program — the reserved codes and the
+pass-through codes alike (the set `qrsh` reserves for itself is
+`Exit codes.md`) — is converted **exactly once**, at the single status
+point, before `exit`:
 
-* a code decided at its call site (the 125/126/127/1 flows above, P6's
-  1, the catch-all's 1) passes through as the code;
+* a code decided at its call site (the reserved 125/127/124 flows above —
+  126 is never a call-site code, being the proxy's own status carried
+  through — P6's 124, the catch-all's 124) passes through as the code;
 * a waited child status is decomposed from the POSIX wait word —
   `WIFEXITED` → the exit code itself; `WIFSIGNALED` →
   **`128 + signum`** (the shell convention; the raw value is never
   surfaced, `256 − signum` is never produced, and a conversion past
-  255 folds to the defensive **1**). The disagreement case — a death
-  wake with no waitable status — settles to **1** at the loop sites
+  255 folds to the defensive **124**). The disagreement case — a death
+  wake with no waitable status — settles to **124** at the loop sites
   (P5/P17), upstream of this point.
 
 Signal deaths therefore surface as **130** (SIGINT), **137** (SIGKILL),
@@ -1242,7 +1246,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   spawn report follows the NAK),
   and the per-argument `E2BIG` row (announce exactly 4 MiB as one
   argument: the handshake completes, `execve` fails at the kernel
-  limit — the 126 `cannot execute …` `SpawnFault` class, remote
+  limit — the 125 `cannot execute …` `SpawnFault` class, remote
   process exit 0).
 * **The bootstrap sandbox (L1–L3)** — local end-to-end over the fake
   proxy, with the master's self-artifact as corpus by default (or `--exe`
@@ -1256,8 +1260,8 @@ unsafe blocks                  all in src/procx.rs (containment)
   * **L2** — the lane-level short-`N` tamper (the fake proxy rewrites
     the consumed line's `head -c "N"` to a smaller `N'` before handing
     it to the shell): the staged file ends short, and the length row
-    fires — report **126** `bootstrap failed: length`, the master
-    logs `remote: …` and exits **126**; no `execve` of a partial
+    fires — report **125** `bootstrap failed: length`, the master
+    logs `remote: …` and exits **125**; no `execve` of a partial
     artifact. Lane-level is the *only* way this row can fire: the
     master publishes the length and the bytes from one read of its own
     artifact, so a locally short source carries the matching length and
@@ -1295,7 +1299,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   and the payload-fidelity lane green through the `E2BIG` row.
 * **Bootstrap lane:** the sandbox green — L1 (the fileless
   `(deleted)` assertion and the post-session diff), L2 (the length
-  negative, 126), L3 (the shape).
+  negative, 125), L3 (the shape).
 * **No-trace:** the audit green, both the local-sandbox post-check and
   the Qubes run, with the journal-set assertions in both directions
   (default window ↔ default-path set; `-d` window ↔ superset), content-

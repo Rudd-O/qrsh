@@ -150,9 +150,10 @@ fn m3_proxy_kill_137() {
     let _ = scavenge_cmdline(b"sleep\0300\0", lane.as_os_str().as_bytes(), libc::SIGTERM);
 }
 
-/// M4: refused domain -> 125 (ack-phase EOF semantics)
+/// M4: refused domain -> 126 (the proxy's permission-denied status,
+/// carried through)
 #[test]
-fn m4_refused_domain_125() {
+fn m4_refused_domain_126() {
     let lane = lane();
     let (rc, _out, err, _t0, _t1) = run_master(
         None,
@@ -165,15 +166,16 @@ fn m4_refused_domain_125() {
     );
     assert_eq!(
         rc,
-        125,
-        "M4 refused-domain-125: err={:?}",
+        126,
+        "M4 refused-domain-126: err={:?}",
         String::from_utf8_lossy(&err)
     );
-    // a spawn failure settles the same 125 (the channel dies before
-    // the proxy is born); only the proxy's own refusal is the pass
+    // the master's own spawn failure settles 127 with its "cannot
+    // launch" line; the proxy's own refusal is the 126 carried
+    // through (the exit-code spec, section 3)
     assert!(
         !err.windows(13).any(|w| w == b"cannot launch"),
-        "M4 refused-domain-125: the 125 is a spawn failure, not the \
+        "M4 refused-domain-126: the 126 is a spawn failure, not the \
          proxy's refusal: lane={} err={}",
         lane.display(),
         String::from_utf8_lossy(&err)

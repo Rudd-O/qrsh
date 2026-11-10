@@ -110,7 +110,7 @@ fn j4_capacity_refusal() {
 // j5' — exactly the cap (<= passes): one 4 MiB - 1 byte argument +
 // NUL.  The handshake completes; `execve` then fails E2BIG and the
 // spawn-failure class settles it: the `SpawnFault` frame carries
-// code 126, `cannot execute ...: exec failed` — and the remote
+// code 125, `cannot execute ...: exec failed` — and the remote
 // process itself exits 0 (the frame carries the code)
 #[test]
 fn j5_e2big_at_cap() {
@@ -120,7 +120,7 @@ fn j5_e2big_at_cap() {
     assert_eq!(r.exec_reply, Some(20), "exec reply (the command was accepted)");
     let (conf, frames) = split_lenient(&r.raw);
     let (ret, msg) = conf.expect("the E2BIG run reports its spawn fault on the channel");
-    assert_eq!(ret, 126, "spawn fault code");
+    assert_eq!(ret, 125, "spawn fault code");
     let preview: Vec<u8> = msg.iter().take(48).copied().collect();
     assert!(
         msg.starts_with(b"cannot execute "),

@@ -196,7 +196,7 @@ fn t1_streams_and_closes() {
 // signal delivery  --  the injected frame is the retired signal-relay
 // frame (u16-BE signum), and if the
 // remote delivered it the trap would write GOTINT to stderr.  The
-// channel-EOF end (rc 1) is intact.  The command's leading
+// channel-EOF end (rc 124) is intact.  The command's leading
 // `echo $$` is this case's own pid probe for the orphan tidy below
 // (ordinary child stderr on stream 1, not the discarded inbound lane).
 #[test]
@@ -219,7 +219,7 @@ fn t2_inbound_stream1_discarded() {
     reply_ok(&r, "t2");
     let (ret, frames) = frames_of(&r, "t2");
     assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
-    assert_eq!(r.rc, 1, "channel-EOF path must return 1, got {}", r.rc);
+    assert_eq!(r.rc, 124, "channel-EOF path must return 124, got {}", r.rc);
     assert!(
         !streamed(&frames, 1).windows(7).any(|w| w == b"GOTINT\n"),
         "inbound stream-1 frame must be discarded, not delivered"

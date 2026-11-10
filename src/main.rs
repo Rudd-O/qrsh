@@ -11,8 +11,8 @@
 //!
 //! Top-level catch-all (spec section 4.1): an unhandled panic becomes
 //! one line to stderr (the master end adds the syslog line; the remote
-//! end adds one only when `-d` was set) and exit 1 — the top-level
-//! handler the spec pins (exit 1 + report).  The panic policy is
+//! end adds one only when `-d` was set) and exit 124 — the top-level
+//! handler the spec pins (exit 124 + report).  The panic policy is
 //! unwind (the section 4.7 choice, declared in Cargo.toml), caught here;
 //! every normal terminal status is converted exactly once, at the
 //! single status point (section 4.7), before `std::process::exit`.
@@ -67,7 +67,7 @@ fn main() {
             // stderr (both roles); then the crash pair to syslog on
             // the role's ident, unconditional — a crash is an error-class
             // event, not a debug one (the section 4.8 emission rule);
-            // the exit is the catch-all's own `Code(1)` through the
+            // the exit is the catch-all's own `Code(124)` through the
             // single status point
             let msg = panic_message(&boxed);
             eprintln!("qrsh: unhandled error in the main loop: {msg}");
@@ -81,7 +81,7 @@ fn main() {
                     log::remote_error(&format!("traceback: {msg}"));
                 }
             }
-            Outcome::Code(1)
+            Outcome::Code(124)
         }
     };
     std::process::exit(u8::from(outcome) as i32);

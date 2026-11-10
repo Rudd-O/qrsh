@@ -3,9 +3,14 @@
 One statically linked Rust binary, two roles: **master** (calling side, spawns
 `qrexec-client-vm <vm> qubes.VMShell`) and **remote** (called side, runs
 fileless from the artifact the master streams over the channel). The
-normative specs are `doc/specs/Main specification.md` and the companion
-`doc/specs/Wire protocol.md` (the main spec's section 3 points there;
-source comments name that document "the wire spec").  Comments cite
+normative specs are `doc/specs/Main specification.md`, the companion
+`doc/specs/Wire protocol.md`, and `doc/specs/Exit codes.md` (the
+exit-code behavior: the caller's status — the contract — versus the
+internal codes the machinery uses, and which codes `qrsh` reserves for
+itself — the wire spec's §3.7 and the main spec's §4.7 point there; the
+main spec's section 3 points to the wire spec; source comments name the
+wire document "the wire spec").
+Comments cite
 sections, and spec + README must match shipped behavior (definition of
 done, main spec §5.6).
 

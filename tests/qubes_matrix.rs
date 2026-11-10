@@ -296,8 +296,8 @@ struct Windows {
 
 fn preflight(vm: &str) {
     let (rc, out, _err) = drain(vm, &["bash", "-c", "echo preflight-ok"], &[], None, CASE);
-    if rc == Some(125) {
-        eprintln!("VM {vm:?} refused the domain (does it exist / run the qubes.VMShell service?)");
+    if rc == Some(126) {
+        eprintln!("VM {vm:?} refused the connection (the proxy's permission-denied status)");
         std::process::exit(2);
     }
     if rc != Some(0) || !contains_b(&out, b"preflight-ok\n") {

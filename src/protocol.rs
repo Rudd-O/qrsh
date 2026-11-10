@@ -63,9 +63,12 @@ pub(crate) enum Outcome {
 // Every terminal status of the program converges here, converted
 // ONCE, before `std::process::exit`:
 //
-//   * `Outcome::Code` — a code decided at its call site: the
-//     clean-refusal 125, the spawn-failure 126, the cannot-execute
-//     127, the refusal flows, P6's 1, the catch-all's 1;
+//   * `Outcome::Code` — a reserved code, settled at its named position
+//     (the exit-code spec, section 2): the folded 125 (no-report /
+//     refusal / spawn failure — chosen at the position, or copied out
+//     of the remote's report), the cannot-execute 127, P6's 124, the
+//     catch-all's 124; 126 never settles here — it is the proxy's own
+//     status, carried through as `Outcome::Child` (section 3);
 //   * `Outcome::Child` — a waited child's status, decomposed already
 //     by the one reaping site: exit → the code itself; signal →
 //     128 + signum (the shell convention; never the raw 256 -
@@ -74,7 +77,7 @@ pub(crate) enum Outcome {
 // Signal deaths surface as 130 (SIGINT), 137 (SIGKILL), … — the
 // `tsig` probe pins 137 against this boundary.  The panic policy is
 // unwind (the section 4.7 choice, declared in Cargo.toml): the
-// catch-all is its own `Code(1)` flow, not a bypass of this point.
+// catch-all is its own `Code(124)` flow, not a bypass of this point.
 impl From<Outcome> for u8 {
     fn from(o: Outcome) -> u8 {
         match o {
@@ -106,6 +109,6 @@ mod tests {
         assert_eq!(u8::from(Outcome::Child(WaitStatus::Signaled(2))), 130);
         assert_eq!(u8::from(Outcome::Child(WaitStatus::Exited(42))), 42);
         assert_eq!(u8::from(Outcome::Code(125)), 125);
-        assert_eq!(u8::from(Outcome::Code(1)), 1);
+        assert_eq!(u8::from(Outcome::Code(124)), 124);
     }
 }

@@ -66,7 +66,7 @@ pub fn parse_header(h: &[u8; PACKLEN]) -> (u16, bool, u32) {
 /// message).  It is OFF the live wire now — the live spawn report is
 /// the framed `SpawnConfirmation`/`SpawnFault` pair — it survives as
 /// the dead boot script's fault residue: the wire spec §3.2.3 fail classes
-/// "land on this lane as confirmation 126 + msg" before the handshake
+/// "land on this lane as confirmation 125 + msg" before the handshake
 /// begins, and the bootstrap-delivery scrape judges them with this.
 pub fn parse_confirmation(acc: &[u8]) -> Option<(u16, &[u8])> {
     if acc.len() < 6 {

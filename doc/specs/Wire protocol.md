@@ -39,7 +39,7 @@ the channel carry the 8-byte-header multiplex frames of §3.5.
           bash (the qubes.VMShell service) runs the helper line:
                       mktemp -d → a private mode-0700 workspace
                   head -c N → stage the artifact off the stream
-            chmod 700 → verify wc -c == N (else the 126 residue)
+            chmod 700 → verify wc -c == N (else the 125 residue)
         exec 3< file → rm file → rmdir  (removal precedes exec)
                             exec -a qrsh /proc/self/fd/3 -s [-d]
                                       (the remote role begins)
@@ -106,7 +106,7 @@ Step by step:
    no environment override of any kind); `head -c N` stage the
    artifact off the stream; `chmod 700` (normative before the exec);
    verify the staged byte count against the published `N` — a failure
-   writes the unframed 126 fault residue and exits 126 (§3.2.3); pin
+   writes the unframed 125 fault residue and exits 125 (§3.2.3); pin
    the inode with `exec 3<`; remove the file and the directory,
    **preceding the session exec, full stop**; and `exec -a qrsh
    /proc/self/fd/3 -s [-d]` — the remote role begins, fileless:
@@ -238,13 +238,13 @@ form, with the substitutions in angle brackets:
 
 ```
 d=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done;
-[ -z "$d" ] && { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; };
-head -c "<N>" >"$d/b" || { printf "\000\176\000\000\000\031""bootstrap failed: payload"; exit 126; };
-chmod 700 "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; };
-sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "<N>" ] || { printf "\000\176\000\000\000\030""bootstrap failed: length"; exit 126; };
+[ -z "$d" ] && { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; };
+head -c "<N>" >"$d/b" || { printf "\000\175\000\000\000\031""bootstrap failed: payload"; exit 125; };
+chmod 700 "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; };
+sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "<N>" ] || { printf "\000\175\000\000\000\030""bootstrap failed: length"; exit 125; };
 exec 3<"$d/b";
-rm -f "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; };
-rmdir "$d" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; };
+rm -f "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; };
+rmdir "$d" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; };
 exec -a "qrsh" /proc/self/fd/3 -s "$@"
 ```
 
@@ -298,16 +298,16 @@ the master does not know (and does not need) the remote UID, and no
   read; the service environment is arbitrary, and a storage location
   steered by environment is an attack face with zero benefit.
 * **Removal precedes execution (§3.2.1 step 6).** `rm`/`rmdir` failure
-  here is a *failure* — workspace-class report 126, exit. The
+  here is a *failure* — workspace-class report 125, exit. The
   length check pins the file's presence (its count was just read off
   it), and `exec 3<` pins the inode down before it is executed.
 
 #### 3.2.3 The script's fault protocol (normative)
 
 All script-side failures that can still write do so as **one
-unframed report** on the channel stdout — code **126** throughout
-(the "other spawn failure" class, so the master surfaces it with its
-`remote: <msg>` line) — and then `exit 126`.  Each report is one
+unframed report** on the channel stdout — code **125** throughout
+(the *no report / refusal / spawn failure* class, so the master surfaces it with its
+`remote: <msg>` line) — and then `exit 125`.  Each report is one
 `printf`: the 6-byte head with the message length in octal,
 substituted in by the master at generate time, never computed by the
 script, followed by the message. The message set is fixed at three
@@ -315,16 +315,16 @@ strings:
 
 | Row | Condition | Report code | Message | Len (decimal → octal byte) |
 |---|---|---|---|---|
-| 1 | `mktemp`, `chmod`, `rm`, or `rmdir` failed — the workspace in any sense (creation, making executable, removal) | 126 | `bootstrap failed: workspace` | 27 → `\033` |
-| 2 | `head -c "<N>"` errored (disk full, I/O). An early channel EOF instead leaves a *short* file, which row 3 catches — `head` itself exits 0 on EOF | 126 | `bootstrap failed: payload` | 25 → `\031` |
-| 3 | staged length ≠ published `N` (§3.6) | 126 | `bootstrap failed: length` | 24 → `\030` |
+| 1 | `mktemp`, `chmod`, `rm`, or `rmdir` failed — the workspace in any sense (creation, making executable, removal) | 125 | `bootstrap failed: workspace` | 27 → `\033` |
+| 2 | `head -c "<N>"` errored (disk full, I/O). An early channel EOF instead leaves a *short* file, which row 3 catches — `head` itself exits 0 on EOF | 125 | `bootstrap failed: payload` | 25 → `\031` |
+| 3 | staged length ≠ published `N` (§3.6) | 125 | `bootstrap failed: length` | 24 → `\030` |
 | 4 | `exec 3<` fails to open the inode *despite* the length pre-check, or the final `exec -a` fails **after** the removals (e.g. a `noexec` mount on the workspace) | — (no lane: the shell exits on a failed redirection to `exec`; after its own failed `exec` there is no code that can run) | — | — |
 
 Row 4 is the one un-watchable edge, *recorded* as such: the master's
 delivery hits the dead lane → the proxy-death report (§4.3.4 item 3)
 settles the run, *plus* the shell's stderr on the calling terminal
 (actionable, because the proxy inherited the terminal). The master
-never needs to distinguish rows among the 126 class for flow control:
+never needs to distinguish rows among the 125 class for flow control:
 a complete residue settles the run the same way every fault report
 does (`remote: <msg>`, that code); the message is the diagnostic.
 
@@ -333,7 +333,7 @@ does (`remote: <msg>`, that code); the message is the diagnostic.
 Artifact of `N = 1_048_576` bytes, no `-d`. The generated line is:
 
 ```
-exec bash -c 'd=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; head -c "1048576" >"$d/b" || { printf "\000\176\000\000\000\031""bootstrap failed: payload"; exit 126; }; chmod 700 "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "1048576" ] || { printf "\000\176\000\000\000\030""bootstrap failed: length"; exit 126; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; rmdir "$d" || { printf "\000\176\000\000\000\033""bootstrap failed: workspace"; exit 126; }; exec -a "qrsh" /proc/self/fd/3 -s "$@"' sh
+exec bash -c 'd=""; for b in /run/user/$EUID /tmp /var/tmp; do d=$(mktemp -d "$b/.bsh.XXXXXXXX" 2>/dev/null) && break; done; [ -z "$d" ] && { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; head -c "1048576" >"$d/b" || { printf "\000\175\000\000\000\031""bootstrap failed: payload"; exit 125; }; chmod 700 "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; sz=$(wc -c <"$d/b" 2>/dev/null); [ "$sz" = "1048576" ] || { printf "\000\175\000\000\000\030""bootstrap failed: length"; exit 125; }; exec 3<"$d/b"; rm -f "$d/b" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; rmdir "$d" || { printf "\000\175\000\000\000\033""bootstrap failed: workspace"; exit 125; }; exec -a "qrsh" /proc/self/fd/3 -s "$@"' sh
 ```
 
 The only number that varies per session is `1048576` (the length `N`, in
@@ -412,7 +412,7 @@ never partial. Report codes:
 * `127` — the child's classified "cannot execute" byte
   (`ENOENT`/`EACCES`/`ENOEXEC`; message `cannot execute <cmd>: no such
   file or directory`).
-* `126` — every other exec failure (message
+* `125` — every other exec failure (message
   `cannot execute <cmd>: exec failed`); the remote's pre-fork spawn
   failures of §4.4.3 (message `cannot spawn <cmd>: …`); and the
   corrupt-lane-byte class (message `child died before exec`).
@@ -428,7 +428,7 @@ spare.
 The **unframed** report — `u16 retval` (big-endian), `u32 len(msg)
 (big-endian), `msg`, `6 + len(msg)` bytes — survives on the wire in
 exactly one place: the boot script's §3.2.3 fault residue, which
-lands on the lane before the handshake (code `126`, the row's fixed
+lands on the lane before the handshake (code `125`, the row's fixed
 message string) and is scraped by the master at the delivery position
 (§4.3.4 item 3) — the one position where it is readable whole; a
 complete residue settles on its own code through the `remote: <msg>`
@@ -525,13 +525,22 @@ substitution; read with §1.4, it does not protect against the master.
 
 ### 3.7 Exit codes (status classes, normative)
 
-Every terminal status of either role resolves to one of:
+The normative specification of exit codes — the status the **master**
+surfaces to its caller (the contract a caller's program may rely on),
+versus the codes the other plane uses (the remote role's own exit, the
+report codes, the helper's and the proxy's exits) — is **`Exit codes.md`**
+(same directory); the table below is the summary of the caller's status,
+and `Exit codes.md` is authoritative (its §5 is the map from the other
+plane to this one).
+
+Every terminal status of the master — the status its caller sees —
+resolves to one of:
 
 | Status | Meaning |
 |---|---|
-| **125** | *no report / refusal*: no spawn report — the lane's EOF before the frame is complete, a wrong code byte at the report position, a `SpawnFault` refused at its length check, a truncated report payload (domain absent, the service did not report — including the dead boot channel with no §3.2.3 residue to scrape); the command-handshake refusal class (length check, premature EOF, non-NUL-terminated block, wrong code byte) — the remote answers `ExecNAK` and exits 125, and the master's read of that NAK settles 125; the proxy-death report's not-yet-reaped arm (§4.3.4 item 3). |
-| **126** | *other spawn failure*: the remote child's classified "other errno" exec failure, the remote's pre-fork spawn failures (`cannot spawn <cmd>: …`), and the remote's corrupt-lane-byte boot class; and every boot-script fault row on the called side (§3.2.3), which the master settles as its own 126 through the `remote: <msg>` line. |
-| **127** | *cannot execute*: the remote child's `ENOENT`/`EACCES`/`ENOEXEC` class (message `cannot execute <cmd>: no such file or directory`); the master's own proxy-spawn failure (fork/exec/wiring); and the master's artifact read failure (its `open`/`read` of the deliverable). |
+| **125** | *no report / refusal / spawn failure*: no spawn report — the lane's EOF before the frame is complete, a wrong code byte at the report position, a `SpawnFault` refused at its length check, a truncated report payload (domain absent, the service did not report — including the dead boot channel with no §3.2.3 residue to scrape); the command-handshake refusal class (length check, premature EOF, non-NUL-terminated block, wrong code byte) — the remote answers `ExecNAK` and exits 125, and the master's read of that NAK settles 125; the remote's spawn failures — the fault code the remote puts on the `SpawnFault` frame (the pre-fork class, an `execve` "other errno", the corrupt-lane-byte boot class — main spec §4.4.3/§4.4.4), which the master settles as its own 125; and every boot-script fault row on the called side (§3.2.3), which the master settles as its own 125 through the `remote: <msg>` line; the proxy-death report's not-yet-reaped arm (§4.3.4 item 3). |
+| **126** | *the proxy's permission-denied status, carried through*: the `qrexec-client-vm` proxy's own exit when QubesOS denies the connection ("Request refused") — the master surfaces it by passing the proxy's waited status through (§4.3.4 item 3, §4.3.7). `qrsh` generates no 126 of its own (`Exit codes.md`). |
+| **127** | *cannot execute*: the remote child's `ENOENT`/`EACCES`/`ENOEXEC` class — the fault code on the `SpawnFault` frame (message `cannot execute <cmd>: no such file or directory`); the master's own proxy-spawn failure (fork/exec/wiring); and the master's artifact read failure (its `open`/`read` of the deliverable). |
 | the child's own code | a clean session: the waited child's (remote) or proxy's (master) `WIFEXITED` code, carried end to end. |
 | **128 + signum** | signal death, converted once at the status point (§4.7): 130 for SIGINT, 137 for SIGKILL, … Never the raw negative, never `256 − signum`. |
-| **1** | the defensive-default class: usage errors (either face); the remote's channel-EOF-with-live-child (P6); the remote's confirmation-channel death before the session (§4.4.5); the master's saved-stderr dup failure and confirmation-phase read fault (§4.3.3/§4.3.5); defensive status disagreements (death wake with no waitable status, P5/P17); and the top-level catch-all (an unhandled panic, §4.1). |
+| **124** | the defensive-default class: usage errors (either face); the remote's channel-EOF-with-live-child (P6) and the remote's defensive P5 disagreement (a death wake with no waitable status), both carried as the proxy's status; the master's saved-stderr dup failure and boot-phase read fault (§4.3.3/§4.3.4/§4.3.5); the master's own defensive P17 disagreement; and the top-level catch-all (an unhandled panic, §4.1). |
