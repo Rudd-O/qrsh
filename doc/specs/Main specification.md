@@ -897,8 +897,9 @@ branch order: (1) child stdout → (2) child stderr → (3) child death
 * **No group kill — by construction.** The program contains no
   kill of the child at all — no group kill, no single-`pid` kill:
   both candidate sites are simply absent, with no
-  placeholder. P5 returns the child's status and is done; P6 returns 1
-  and is done, with the child (and its subtree) orphaned in both cases.
+  placeholder. P5 returns the child's status and is done; P6 returns
+  124 and is done, with the child (and its subtree) orphaned in both
+  cases.
   The orphans EPIPE at their next write (their stdout/stderr lose their
   read ends when the process exits) and die then, or — staying quiet —
   linger indefinitely: **the accepted case**, directly. The failure
