@@ -125,7 +125,7 @@ fn main() {
         std::process::exit(1);
     }
     if vm.starts_with("refuse") {
-        eprint!("Request refused\n");
+        eprintln!("Request refused");
         std::process::exit(126);
     }
     // the section 5.5 hooks: capture the frozen line and apply the
@@ -195,7 +195,7 @@ fn hand_to_bash(line: &[u8]) {
     // argv[0] must be the plain name, not the path: execv already
     // carries the path, and passing it twice makes bash interpret the
     // quoted copy as a command word (`bash bash -c ...`)
-    let argv = vec![
+    let argv = [
         std::ffi::CString::new("bash").expect("argv0"),
         std::ffi::CString::new("-c").expect("-c"),
         std::ffi::CString::new(script.as_str()).expect("the script"),
