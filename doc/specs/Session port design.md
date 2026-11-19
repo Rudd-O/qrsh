@@ -250,10 +250,13 @@ loop).
   most once, and the close ends the lane: on the master, once
   `StdoutClosed` is received, no further `StdoutData` or `StdoutClosed`,
   and once `StderrClosed` is received, no further `StderrData` or
-  `StderrClosed`; on the remote, once `StdinClosed` is received, no
-  further `StdinData` or `StdinClosed`. A correct peer never violates
-  this — the remote emits each close exactly once, on its source's EOF,
-  and the master emits `StdinClosed` exactly once, on TTY EOF — so this
+  `StderrClosed`, and once the child-stdin-close report
+  (`StdinClosed`) is received, no further `StdinClosed`; on the remote,
+  once `StdinClosed` is received, no further `StdinData` or
+  `StdinClosed`. A correct peer never violates this — the remote
+  emits each close exactly once, on its source's EOF, and the
+  child-stdin-close report exactly once, on the child's stdin EOF, and
+  the master emits `StdinClosed` exactly once, on TTY EOF — so this
   guards corruption/bug, in the same spirit as the length cap. It
   **tightens** the legacy wire-spec §3.5.4 rule that repeatedly-arriving
   closes and data-after-close are no-ops, never errors — that tolerance
@@ -341,7 +344,7 @@ small and safe:
 | **Incremental I/O model, both directions** (well-typed parser + sender, `poll`-driven) | reuse the boot `TLVFrame::decode`/`try_write`; or a byte-source `decode_bytes` + re-pointed `FrameAcc::pop` | read: non-blocking + position-independent + legible; write: **avoids the mutual-write-block** (§4.4). The boot's blocking/position-based decode and blocking `try_write` are the wrong shape for a `poll` loop. |
 | **0-or-1 frame in flight per direction** | `FrameAcc`-style buffer (N complete + 1 partial) | tiny, well-typed state; the framing is a *type*, not a byte fiddle; "no human mistakes" when editing (§4.5) |
 | **Source exclusion: do not poll the source fd while an outbound frame is in flight; cap the source read at `MAX_MUX_READ`** | keep polling the source and buffer the read locally (the legacy shape) | bounds qrsh's local buffering to the in-flight frame; the back-pressure stays in the kernel (the child blocks on a full pipe, the master's terminal in the line discipline) instead of accumulating ever more data locally while the peer has not finished reading the frame in flight; the read cap keeps the prepared frame bounded (§4.2) |
-| **6 direction-specific session codes (23–28)** | stream-in-payload (2 codes); stream-specific 4 codes (`Data0`/`Data1`/`Close0`/`Close1`) | each code has one meaning and the type name matches it — the "well-typed, no confusion" goal (§4.5); each receiver's fixed set is disjoint; a no-payload `*Closed` cannot carry a stream in a body it has (§5) |
+| **6 direction-specific session codes (23–28)** | stream-in-payload (2 codes); stream-specific 4 codes (`Data0`/`Data1`/`Close0`/`Close1`) | each code has one meaning per direction and the type name matches it — the "well-typed, no confusion" goal (§4.5); code `26` travels both ways (one meaning per direction), and each receiver's fixed set is disjoint; a no-payload `*Closed` cannot carry a stream in a body it has (§5) |
 | **Retire `writev`** | keep `writev` for header+payload atomicity | the B6 tear class is **moot** for an incremental receiver (it waits for the rest of a partial frame by construction); the session was `writev`'s only user |
 | **New `procx::write_some`** | reuse `write_all` (partial-write loop) | `write_all` blocks to completion — exactly the blocking that causes the mutual-write-block; `write_some` is a single `poll`-driven write |
 | **Length cap at the select step + EOF-mid-frame discard** | none (trust the sender) | the sender is trusted (self-delivery), but channel *corruption* and mid-frame *EOF* are real; both are cheap, one-place defenses (§4.3) |
@@ -360,13 +363,17 @@ small and safe:
 `ExecNAK 19`, `ExecAck 20`, `SpawnConfirmation 21`, `SpawnFault 22`.
 
 **Session — new (codes 23–28), direction-specific.** The frame type is
-**direction-specific**: each code has exactly one meaning and the type
-name matches it, so the dispatch is a straight, unambiguous `match`
-(§4.5). Each direction is a separate byte stream (the master's
-`proxy_in`/`proxy_out`, the remote's `0`/`1`), so each receiver sees a
-fixed, disjoint subset of the codes — the master's channel input carries
-the remote's child output, the remote's channel input carries the
-master's keyboard. The demux at each end is by code, exactly the shape
+**direction-specific**: each code has exactly one meaning per
+direction and the type name matches it, so the dispatch is a straight,
+unambiguous `match` (§4.5).  Code `26` travels both ways, with a
+different meaning in each direction: the master's `StdinClosed` is its
+TTY EOF, the remote's `StdinClosed` is the report that the child
+closed its own stdin.  Each direction is a separate byte stream (the
+master's `proxy_in`/`proxy_out`, the remote's `0`/`1`), so each
+receiver sees a fixed, disjoint subset of the codes — the master's
+channel input carries the remote's child output, the remote's channel
+input carries the master's keyboard. The demux at each end is by code,
+exactly the shape
 of the existing `read_expected_frame_code` / `read_either` machinery:
 
 | Code | Frame | Direction | Payload | Replaces (legacy) |
@@ -374,24 +381,27 @@ of the existing `read_expected_frame_code` / `read_either` machinery:
 | `23` | `StdinData` | master→remote | keystroke bytes | stream-0 data (keyboard → child stdin) |
 | `24` | `StdoutData` | remote→master | child stdout bytes | stream-0 data (child stdout → local stdout) |
 | `25` | `StderrData` | remote→master | child stderr bytes | stream-1 data (child stderr → saved stderr) |
-| `26` | `StdinClosed` | master→remote | none | stream-0 close (TTY EOF → close child stdin) |
+| `26` | `StdinClosed` | both — one meaning per direction | none | stream-0 close: the TTY EOF (master→remote, close child stdin); the child-stdin-close report (remote→master, master `close(0)` + stop framing) |
 | `27` | `StdoutClosed` | remote→master | none | stream-0 close (child stdout EOF → `close(1)`) |
 | `28` | `StderrClosed` | remote→master | none | stream-1 close (child stderr EOF → close saved stderr) |
 
 Each receiver's parser `expect`s its set (§4.3): the master's
-channel input starts at `{StdoutData, StderrData, StdoutClosed,
-StderrClosed}`; the remote's channel input starts at `{StdinData,
-StdinClosed}`. The sets are **stateful** — each drops the codes of a
-lane when that lane's close arrives (lane monotonicity, below) — and
-a code outside the current set fails the read with the existing
-`FrameReadError`.
+channel input starts at `{StdoutData, StderrData, StdinClosed,
+StdoutClosed, StderrClosed}` — the `StdinClosed` lane is close-only
+(the child-stdin-close report, with no data code of its own); the
+remote's channel input starts at `{StdinData, StdinClosed}`. The sets
+are **stateful** — each drops the codes of a lane when that lane's
+close arrives (lane monotonicity, below) — and a code outside the
+current set fails the read with the existing `FrameReadError`.
 
 **Lane monotonicity (protocol invariant).** Each close frame is emitted
 at most once and is final for its lane: on the master, `StdoutClosed` is
-never followed by `StdoutData` or `StdoutClosed`, and `StderrClosed` is
-never followed by `StderrData` or `StderrClosed`; on the remote,
-`StdinClosed` is never followed by `StdinData` or `StdinClosed`. The
-lanes are independent — a close on one never constrains the other. The
+never followed by `StdoutData` or `StdoutClosed`, `StderrClosed` is
+never followed by `StderrData` or `StderrClosed`, and the
+child-stdin-close report (`StdinClosed`) is never followed by another
+`StdinClosed`; on the remote, `StdinClosed` is never followed by
+`StdinData` or `StdinClosed`. The lanes are independent — a close on
+one never constrains the other. The
 receiver enforces the invariant with the stateful expected set (§4.3); a
 violation is a protocol error (handling deferred, §10).
 
@@ -400,10 +410,12 @@ violation is a protocol error (handling deferred, §10).
 `StdinData`/`StdoutData`/`StderrData` are payload frames in the shape of
 `SpawnFault` (`frame.rs:533`): `From<Self> for Vec<u8>` lays out
 `code + 3-byte length + payload`, and the incremental parser reads it
-back. The master never emits stream-1 traffic (no signal lane, main
-spec §4.3.6);
-the remote never emits `Stdin*` traffic (it only *receives* it) — both
-constraints carry over unchanged.
+back. The direction constraints carry over from the legacy wire: the
+child's data codes (`24`/`25`) flow remote→master only — the master
+never emits `StdoutData` or `StderrData` — and the keyboard code
+(`23`) flows master→remote only: the remote never emits `StdinData`
+(its only keyboard-lane traffic is the `StdinClosed` report, the
+child's own stdin EOF).
 
 **Mapping, legacy → new (per direction):**
 
@@ -421,6 +433,7 @@ constraints carry over unchanged.
 | master honors `stream 1, !active` → `close(saved)` | `StderrClosed` → `close(saved)` |
 | remote demuxes `stream 0, active` → child stdin | `StdinData` → child stdin |
 | remote honors `stream 0, !active` → close child stdin | `StdinClosed` → close child stdin |
+| (no legacy — new) the child closes its own stdin, the remote reports it | `StdinClosed` (code `26`, remote→master) → master `close(0)`, stops framing |
 
 **Length-field note.** The legacy header used a **4-byte** payload
 length (`u32`); the `TLVFrame` header uses a **3-byte** length
@@ -503,7 +516,7 @@ addition of `write_some` and the retirement of `writev`.
 | **QA invariants** | `writev_syscall_one` (`pattern_qa.rs:344`) and `writev_all_one_call` (`:351`) → **retire** (the session is the only `writev` user; post-port `writev` is unused). `poll`/`waitpid`/`setsid`/`setpgid`/`unsafe`-containment counts are **unchanged**. Optionally add a "session frames are `TLVFrame`s / the session has no `writev` and no blocking frame write" assertion | `tests/pattern_qa.rs`; `Main specification.md` §5.3 |
 | **Test harness codec** | Re-implement `frame`, `demux_frames`, `split_confirmation`, `split_lenient`, `streamed`, `has_close` for the 4-byte header (the harness *encodes* session frames, so it lays `code + 3-byte length + payload`). `spawn_report_head` is **unchanged** (the spawn report is already a `TLVFrame`). The harness must byte-match the crate or the whole local suite (t1–t7b, tsig, p10, psn, L1–L3) goes red | `tests/common/mod.rs:666–802`; consumers in `remote_suite.rs`, `payload_fidelity.rs`, `master_suite.rs` |
 | **Fake proxy** | **Unaffected** — it consumes the helper *line* + boot bytes; it never touches the session frames | `tests/fake_proxy/bin.rs` |
-| **Specs** | `Wire protocol.md` §3.1 (constants — `PACKLEN`/`!HbIx` retire, the 4-byte header and codes 23–28), §3.5 (header, code numbering, and **§3.5.4 rewritten in full**: the `writev` atomicity bullet retires with `writev`; the accumulator bullet ("a whole frame exists before any header decode") is replaced by the **incremental discipline** (0-or-1 in flight, `poll`-driven read/write, over-read cap, length cap, EOF-mid-frame discard, source exclusion (flow control)); the close no-op bullet ("repeatedly-arriving close frames (or data after a close) … are no-ops, never errors") is **tightened** to **lane monotonicity** (a close is once-and-final; a violation is a protocol error — a deliberate behavior change); the one-writer-per-fd bullet is kept), the sequence diagram (steps 7–12, plus the intro note "only from step 7 on does the channel carry the 8-byte-header multiplex frames"). `Main specification.md` §2.1, §2.4, §2.5 (the P1–P4, P7, P8, P10–P13, P15, P16, P18 rows — the `writev` references, the accumulator wording, and the close no-op → protocol-error discipline), §5.3 (the `writev` row → retired; add the `write_some` note). `README.md` stream-honoring description. `Exit codes.md` is **untouched by the port** (no exit status changes); it enters only when the deferred protocol-error handling (§10) settles | `Main specification.md`, `Wire protocol.md`, `README.md` |
+| **Specs** | `Wire protocol.md` §3.1 (constants — `PACKLEN`/`!HbIx` retire, the 4-byte header and codes 23–28), §3.5 (header, code numbering, and **§3.5.4 rewritten in full**: the `writev` atomicity bullet retires with `writev`; the accumulator bullet ("a whole frame exists before any header decode") is replaced by the **incremental discipline** (0-or-1 in flight, `poll`-driven read/write, over-read cap, length cap, EOF-mid-frame discard, source exclusion (flow control)); the close no-op bullet ("repeatedly-arriving close frames (or data after a close) … are no-ops, never errors") is **tightened** to **lane monotonicity** (a close is once-and-final; a violation is a protocol error — a deliberate behavior change); the one-writer-per-fd bullet is kept), the sequence diagram (steps 7–13, plus the intro note "only from step 7 on does the channel carry the 8-byte-header multiplex frames"). `Main specification.md` §2.1, §2.4, §2.5 (the P1–P4, P7, P8, P10–P13, P15, P16, P18 rows — the `writev` references, the accumulator wording, and the close no-op → protocol-error discipline), §5.3 (the `writev` row → retired; add the `write_some` note). `README.md` stream-honoring description. `Exit codes.md` is **untouched by the port** (no exit status changes); it enters only when the deferred protocol-error handling (§10) settles | `Main specification.md`, `Wire protocol.md`, `README.md` |
 
 The harness is *outside* the QA scan (`tests/` is excluded,
 `pattern_qa.rs:7`), so re-writing its codec is *permitted* — but it is a

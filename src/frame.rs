@@ -575,9 +575,11 @@ pub(crate) enum SessionFrame {
     StdoutData(Vec<u8>),
     /// Code 25 — remote to master: the child's stderr bytes.
     StderrData(Vec<u8>),
-    /// Code 26 — master to remote: the TTY EOF, close the child's
-    /// stdin (once-and-final on the lane, so the remote sees it at
-    /// most once).
+    /// Code 26 — both directions, one meaning per direction: master
+    /// to remote — the TTY EOF, close the child stdin; remote to
+    /// master — the child closed its own stdin, close the local
+    /// stdin (each parser's stdin lane is close-only and
+    /// once-and-final, so each end sees it at most once).
     StdinClosed,
     /// Code 27 — remote to master: the child's stdout EOF.
     StdoutClosed,
@@ -626,7 +628,11 @@ fn session_code_name(code: u8) -> &'static str {
 // --- the session's incremental I/O (wire spec section 3.5.4) ---------------
 
 /// One lane of a direction's expected set: the lane's data code and
-/// close code, live until the lane's close frame arrives.  Lane
+/// close code, live until the lane's close frame arrives.  A lane may
+/// be close-only — `data` is 0 (no data code of its own): the master's
+/// channel input carries the remote's child-stdin-close report (code
+/// 26, remote to master) on such a lane, with no matching data code
+/// (wire spec section 3.5.2, one meaning per direction).  Lane
 /// monotonicity (wire spec section 3.5): the close is once-and-final
 /// — it drops BOTH codes from the set; any later frame of either is
 /// the protocol error the sessions apply (port design section 10).
@@ -682,19 +688,21 @@ enum Phase {
 /// remote's P6).
 pub struct SessionParser {
     /// The direction's lanes: the master's channel input is the
-    /// remote's child output (the stdout and stderr lanes); the
-    /// remote's channel input is the master's keyboard (the stdin
-    /// lane).
-    lanes: [Lane; 2],
+    /// remote's child output (the stdout and stderr lanes) plus the
+    /// close-only stdin lane (the child-stdin-close report, code 26,
+    /// remote to master); the remote's channel input is the master's
+    /// keyboard (the stdin lane).
+    lanes: [Lane; 3],
     phase: Phase,
 }
 
 impl SessionParser {
     /// The master's channel input (proxy to master): the remote's
     /// child output — the `StdoutData`/`StdoutClosed` and
-    /// `StderrData`/`StderrClosed` lanes (the master's own
-    /// `StdinData` lane never appears here — the keystroke direction
-    /// is master to remote).
+    /// `StderrData`/`StderrClosed` lanes — plus the close-only stdin
+    /// lane: the child-stdin-close report (`StdinClosed`, code 26,
+    /// remote to master; the master's own `StdinData` lane never
+    /// appears here — the keystroke direction is master to remote).
     pub fn master() -> Self {
         SessionParser {
             lanes: [
@@ -706,6 +714,12 @@ impl SessionParser {
                 Lane {
                     data: u8::from(TLVFrameCode::StderrData),
                     close: u8::from(TLVFrameCode::StderrClosed),
+                    live: true,
+                },
+                Lane {
+                    // close-only: no data code, the close report only
+                    data: 0,
+                    close: u8::from(TLVFrameCode::StdinClosed),
                     live: true,
                 },
             ],
@@ -727,7 +741,13 @@ impl SessionParser {
                 },
                 Lane {
                     // a dead placeholder — the fixed array has room
-                    // for one more lane than this direction needs
+                    // for two more lanes than this direction needs
+                    data: 0,
+                    close: 0,
+                    live: false,
+                },
+                Lane {
+                    // a dead placeholder (the second spare slot)
                     data: 0,
                     close: 0,
                     live: false,
@@ -1439,6 +1459,59 @@ mod tests {
             Ok(Either::Right(_)) => {}
             Ok(Either::Left(_)) => panic!("expected the EOF, got the data frame"),
             Err(e) => panic!("expected the EOF, got errno {e}"),
+        }
+    }
+
+    #[test]
+    fn stdin_closed_is_bidirectional_and_once_per_lane() {
+        use std::io::Write;
+        // code 26 has one meaning per direction: the remote to master
+        // child-stdin-close report rides the master's close-only lane
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        let mut parser = SessionParser::master();
+        wr.write_all(&[26, 0, 0, 0]).unwrap();
+        assert!(matches!(parser.step(rd), Ok(None))); // the code
+        match parser.step(rd) {
+            Ok(Some(SessionFrame::StdinClosed)) => {}
+            other => panic!("expected StdinClosed on the master lane, got {other:?}"),
+        }
+        // the report is once-and-final on its lane: the repeat is a
+        // protocol error
+        wr.write_all(&[26, 0, 0, 0]).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 26),
+            other => panic!("expected UnknownFrameCode for the repeat 26, got {other:?}"),
+        }
+        // the keystroke data code (23) is out of the master's set —
+        // the keystroke direction is master to remote
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        let mut parser = SessionParser::master();
+        wr.write_all(&[23, 0, 0, 1, b'k']).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 23),
+            other => panic!("expected UnknownFrameCode for 23 on the master lane, got {other:?}"),
+        }
+        // the remote's lane keeps its own 26 — the TTY EOF (master to
+        // remote), once-and-final there too; and a code-0 byte is out
+        // of every set (the close-only lane's zero data code does not
+        // select it)
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        let mut parser = SessionParser::remote();
+        wr.write_all(&[26, 0, 0, 0]).unwrap();
+        assert!(matches!(parser.step(rd), Ok(None))); // the code
+        match parser.step(rd) {
+            Ok(Some(SessionFrame::StdinClosed)) => {}
+            other => panic!("expected StdinClosed on the remote lane, got {other:?}"),
+        }
+        wr.write_all(&[26, 0, 0, 0]).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 26),
+            other => panic!("expected UnknownFrameCode for the repeat 26, got {other:?}"),
+        }
+        wr.write_all(&[0, 0, 0, 0]).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 0),
+            other => panic!("expected UnknownFrameCode for code 0, got {other:?}"),
         }
     }
 }

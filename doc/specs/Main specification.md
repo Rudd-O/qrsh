@@ -296,9 +296,9 @@ QA check (§5.3), and by the probe suites (§5.5):
 | remote | channel stdout (`1`)    | W   | whole session |
 | remote | child stdout            | R   | until EOF (→ close frame emitted) |
 | remote | child stderr            | R   | until EOF (→ close frame emitted) |
-| remote | child stdin             | W   | until close frame #0 or EPIPE drop — `O_NONBLOCK` from spawn (the pending flush runs only on the sink's `POLLOUT` wake, §4.4.6; the child keeps the read end, which stays blocking) |
+| remote | child stdin             | W   | until close frame #0, the child's own stdin EOF (HUP watch → close report, code `26`, remote → master, §4.4.6), or EPIPE drop — `O_NONBLOCK` from spawn (the pending flush runs only on the sink's `POLLOUT` wake, §4.4.6; the child keeps the read end, which stays blocking) |
 | remote | death pipe read end     | R   | whole session |
-| master | user TTY (`0`)          | R   | until its EOF (→ close frame #0) |
+| master | user TTY (`0`)          | R   | until its EOF (→ close frame #0) or the child-stdin-close report (code `26`, remote → master — `close(0)`, framing stops, P16) |
 | master | channel = proxy stdout  | R   | until EOF (then excluded) |
 | master | proxy stdin | W | until proxy death |
 | master | local stdout (`1`)      | W   | until close frame #0 or EPIPE drop — `O_NONBLOCK` for the session's duration, restored on every exit including unwind (§4.3.7) |
@@ -324,19 +324,19 @@ reset at the top of every iteration (P10/P12 semantics).
 | P6 | channel EOF while the child is alive | remote | log; **return 124**. The child and its subtree are orphaned (no `killpg`, §4.6); after the channel's read ends die, they EPIPE at their next write. |
 | P7 | `StdinClosed` (code `26`) arrives | remote | `close()` the child stdin; drop the lane. With keyboard bytes still pending the close is **deferred** until the flush has written them out (the child sees every framed byte before the EOF — §4.4.6). A repeat `StdinClosed` — or `StdinData` on the closed lane — is a protocol error (lane monotonicity, wire spec §3.5.2): error-log; settle **124** while the child lives, the remembered status after it. |
 | P8 | a code outside the remote's expected set arrives | remote | the remote's channel input is `{23, 26}` only — anything else (the child's data codes `24/25`, and what the legacy wire carried on stream 1) fails the read as a protocol error: error-log; settle **124** while the child lives, the remembered status after it. The legacy "discarded silently" tolerance is retired (wire spec §3.5.2). |
-| P9 | the child's stdin is gone — the flush write `EPIPE`s | remote | debug-log; `close()` the sink; drop the pending keyboard bytes; **continue** — never fatal. (The write is the pending flush — the sink is `O_NONBLOCK`, §4.4.6 — so the `EPIPE` is the only failure the flush can see.) |
+| P9 | the child's stdin is gone — the flush write `EPIPE`s, or the HUP-only watch wakes (every reader of the child's stdin gone, nothing pending) | remote | debug-log; `close()` the sink; drop the pending keyboard bytes (when the `EPIPE` woke it); **continue** — never fatal. The `EPIPE` is not a death proof: the child may live with all its stdin readers gone — the session runs on (settling per the usual rules — the child's own exit, or the channel's EOF). With the death unremembered at the next wake, the child-stdin-close report is owed — the no-payload `StdinClosed` frame (code `26`, remote → master), emitted at most once while the outbound slot is empty (lane monotonicity, wire spec §3.5.2; §4.4.6 (3b)/(3c)); with the death remembered, the report is not emitted (the P5 status wins). (The write is the pending flush — the sink is `O_NONBLOCK`, §4.4.6 — so the `EPIPE` is the only failure the flush can see; the HUP-only entry is the same fd with the event asked changed — one entry per fd per wait.) |
 | P10 | `EPIPE` sending a frame *to the channel* | remote | drop the frame without a line; set `channel_dead` — a **per-wake** flag: it skips the remaining branches of *this* wake only. The next wake re-tests: the remembered death settles via P5 (the in-flight frame leaves first, D3), channel EOF settles via P6. Never keep framing into a dead channel. |
 | P11 | `StdinData` after `StdinClosed` | remote | the close is once-and-final for its lane (wire spec §3.5.2): the read fails as a protocol error — the same settlement as P8 (124 while the child lives, the remembered status after it); never a silent drop. |
 | P12 | TTY data | master | read up to `MAX_MUX_READ`; prepare the `StdinData` frame (code `23`) — it leaves across wakes on the channel's writability entry; `EPIPE` ⇒ drop the frame, continue — the proxy's death wake (P17) is imminent. |
 | P13 | TTY EOF (Ctrl-D / hangup) | master | emit the no-payload `StdinClosed` frame (code `26`) once; remove the TTY from the read list; the loop continues on the remaining fds. |
 | P14 | local signal reaches the master | master | nothing happens — no handler is installed; the kernel's default disposition ends the master (ssh -T semantics, §4.3.6). |
 | P15 | channel data | master | the incremental parser takes a chunk (≤ `MAX_MUX_READ`); each whole frame is demuxed by code: `StdoutData` → the local-stdout sink's pending buffer; `StderrData` → the saved-stderr sink's pending buffer. The sinks are `O_NONBLOCK` for the session's duration and their bytes leave on the sink's `POLLOUT` wake — the demux itself never writes (§4.3.7). A flush failure (`EPIPE`) ⇒ `close()` + drop that sink **and its pending**, debug-log, continue (per-sink demotion, never fatal). While either sink's pending buffer is full the channel is **out of the read side** (the read-side hold — §4.3.7): the HUP tail — the close frames and the EOF — waits in the channel pipe (its own contents bound it) and is read on the wake after the pending has drained. |
-| P16 | a `*Closed` frame (code `27`/`28`) arrives | master | `close()` the named sink (local stdout / saved stderr) and drop the lane; the parser's expected set shrinks. With bytes still pending the close is **deferred** until the flush has written them out (the caller sees every relayed byte before the EOF — §4.3.7). A repeat — or data on the closed lane — is a protocol error (lane monotonicity, wire spec §3.5.2): error-log; the channel leaves the read side and the session settles on the proxy's status via P17/P18. |
+| P16 | a `*Closed` frame (code `26`/`27`/`28`) arrives | master | `27`/`28`: `close()` the named sink (local stdout / saved stderr) and drop the lane; the parser's expected set shrinks. With bytes still pending the close is **deferred** until the flush has written them out (the caller sees every relayed byte before the EOF — §4.3.7). `26` (the child-stdin-close report, remote → master): `close(0)` — the local stdin — and stop framing: the TTY leaves the read list and no frame goes back on that lane (the report is the lane's only frame, wire spec §3.5.2); idempotent behind `kbd_live` — if the TTY's own EOF (P13) already fired, the arm is a no-op. A repeat — or data on the closed lane — is a protocol error (lane monotonicity, wire spec §3.5.2): error-log; the channel leaves the read side and the session settles on the proxy's status via P17/P18. |
 | P17 | **proxy death** (byte in the death pipe) | master | drain the wake byte(s); `waitpid(WNOHANG)` — one reaping site; the proxy exits with the remote session's status (the `qrexec-client-vm` convention); **remember that status** — the loop returns it once the in-flight frame is out and the channel's final lines are drained (D3: wake order = drain order). The loop stops feeding the proxy stdin before any EPIPE is possible. |
 | P18 | channel EOF | master | the in-flight frame (if any) is discarded (wire spec §3.5.4). The channel is out of the read side while the sinks hold pending bytes (the read-side hold, §4.3.7), so the EOF is observed only on a wake where the pending — the caller's own output — is already out; the arm settles immediately, no re-wake loop. If the death is remembered, the session settles on it — the final lines are drained (D3); otherwise break, then the closeout: `waitpid(WNOHANG)` — and if the proxy has not reaped yet (its channel teardown takes a few milliseconds after the channel goes), the program's **one permitted blocking** `waitpid`; return the status. |
 
 In-wake branch ordering (mandatory): **remote** stdout → stderr → death →
-keyboard flush → channel (D3). **Master**: sink
+keyboard flush → child-stdin close watch → channel (D3). **Master**: sink
 flush → channel → death → keyboard.
 
 ### 2.6 Session-end status flow
@@ -597,7 +597,8 @@ slots are ordered as the wake order below acts on them):
     [ proxy_stdout ]  readable, out of the list once the lane is
                       protocol-dead or the sinks hold pending bytes
     + [ death_pipe_rd ]
-    + [ TTY ]  while kbd_live — the TTY's own EOF (P13) has not
+    + [ TTY ]  while kbd_live — the TTY's own EOF (P13) or the
+               child-stdin-close report (P16, code `26`) has not
                cleared it — the slot is empty, and the death is
                unremembered
 wake order: in-flight advance → (0) sink flush → (1) channel demux
@@ -641,7 +642,13 @@ safe for the whole run.
   → the saved-stderr sink's pending buffer — the demux itself never
   writes (the flush, (0), does).  `StdoutClosed` defers its sink's
   close to the flush (P16; immediate only when the pending is empty);
-  `StderrClosed` likewise.  **Honoring `StdoutClosed` ends in
+  `StderrClosed` likewise.  `StdinClosed` (code `26`, the
+  child-stdin-close report, remote → master) never touches a sink: it
+  closes the local stdin (fd `0`) and stops framing — the TTY leaves
+  the read list, and no frame goes back on the lane (the report is
+  the lane's only frame, wire spec §3.5.2); the arm is idempotent
+  behind `kbd_live`, so a report arriving after the TTY's own EOF
+  (P13) is a no-op.  **Honoring `StdoutClosed` ends in
   `close(1)`** — the master's own stdout is the write side of the
   caller's pipeline, so a downstream `| program` sees EOF once the
   relayed bytes (the pending, then the close) are out; the master's own
@@ -897,13 +904,15 @@ slots are ordered as the wake order below acts on them):
     [2] child stderr  — likewise
     [3] death pipe
     [4] child stdin — writable while keyboard bytes are pending
-        (the flush); one entry per fd — the event asked for changes
-        with the pending state, never a second entry
+        (the flush), HUP-only with nothing pending while the child
+        lives (the close watch); one entry per fd — the event asked
+        for changes with the pending state, never a second entry
     [5] channel in (fd 0) — in the list always; readable, or HUP-only
     while keyboard bytes are pending (one entry per fd — the event
     changes with the keyboard state, never a second entry)
 wake order: in-flight advance → (1) child stdout → (2) child stderr
-    → (3) child death → (3b) keyboard flush → (4) channel
+    → (3) child death → (3b) keyboard flush → (3c) child-stdin
+    close watch → (4) channel
     (D3: wake order = drain order)
 settle: once the death is remembered, the first listed wake where the
     child's lanes hold no data at the poll snapshot settles on it — a
@@ -967,9 +976,25 @@ wire spec §3.5.4).
   remainder.  A flush that completes honors the deferred close (P7) —
   close the child stdin, debug `child stdin closed by peer`.  A flush
   failure is the P9 demotion: debug `child stdin dead`, `close()` the
-  sink, drop the pending, continue — never fatal.  The flush runs
-  only while the child lives (on the death wake and after, the
-  pending was already dropped by (3)).
+  sink, drop the pending, continue — never fatal — and, with the
+  death unremembered, owes the child-stdin-close report ((3c)
+  below).  The flush runs only while the child lives (on the death
+  wake and after, the pending was already dropped by (3)).
+* **(3c) child-stdin close watch (the P9 watch half).** The HUP-only
+  entry on the child's stdin, with nothing pending: every reader of
+  the child's stdin is gone while the child lives — the child closed
+  its own stdin read end (`exec 0<&-`): debug `child closed its
+  stdin`, `close()` the sink, owe the child-stdin-close report — the
+  no-payload `StdinClosed` frame (code `26`, remote → master),
+  prepared at the top of the next wake while the outbound slot is
+  empty, emitted at most once (lane monotonicity, wire spec
+  §3.5.2); the master honors it with `close(0)` and stops framing
+  (§4.3.7).  The entry's own event tells it apart from the flush
+  state: the writable entry (pending bytes) is (3b)'s, and a
+  writable entry that wakes on the HUP resolves there as the P9
+  demotion instead.  The death branch runs earlier on the same wake:
+  a close coinciding with the child's exit is the death's own (the
+  P5 status wins, the report is not emitted).
 * **(4) channel input** — last.  Read even while a frame is in
   flight: the read lands in the keyboard buffer (or is discarded with
   the child), never in the outbound slot, so it cannot disturb the
@@ -1163,7 +1188,8 @@ suffix (`master`/`remote`) — journal filters key on
   `Handshake`, `AwaitSpawn` — plus `step Session enter` and the
   terminal `step Session exit`; `Writing the helper text into the
   other side`, `local sink N dead`, `remote closed stream N`,
-  `channel EOF`. There is no closing pair.
+  `channel EOF`, `child stdin closed, closing local stdin`. There is
+  no closing pair.
 * **Remote line inventory.** Default path: `Started with arguments …`
   (before the handshake — a refusal still shows it); `Started <cmd>`
   after the clean report; the child-exit line — `child exited,
@@ -1178,7 +1204,8 @@ suffix (`master`/`remote`) — journal filters key on
   `exit err` for each of `Start`, `Parsed`, `Handshake`, `Spawn` —
   plus `step Session enter` and the terminal `step Session exit`;
   `Received command …`, `Sent confirmation…`, `child stdin closed by
-  peer`, `child stdin dead`.
+  peer`, `child stdin dead`, `child closed its stdin`, `reporting
+  child stdin close to master`.
 
 Each refusal keeps its **one stderr line** to the caller's terminal
 (outside the frame lane).
@@ -1428,7 +1455,12 @@ unsafe blocks                  all in src/procx.rs (containment)
   child's status), `t7`/`t7b` (the spawn-failure
   report carries the code — process exit 0; and the `StdinClosed`
   frame — the TTY EOF analog — with the death wake beating the
-  channel EOF), `tsig`
+  channel EOF), `t8`/`t8b`
+  (the child's own stdin EOF: the report rides code `26` remote →
+  master — the same code as the TTY EOF, one meaning per direction —
+  owed exactly once, on the HUP-watch arm and on the pending-flush
+  `EPIPE` arm alike, and the session runs on to the child's own
+  exit), `tsig`
   (the status convention: a signal death reports **137**, never the raw
   value), `p10` (channel-loss with a live child: bounded, no spin),
   `psn` (the display pins: mid-session `/proc/<pid>/cmdline` is exactly
@@ -1496,10 +1528,11 @@ unsafe blocks                  all in src/procx.rs (containment)
   and recorded in the build log.
 * **Pattern check:** the forbidden list is zero and the required counts
   hold (§5.3); `unsafe` containment verified (§5.2).
-* **Probe lane:** the pinned remote suite green — all `t1`..`t7b`,
-  `tsig`, `p10`, `psn` (the display pins), the master end-to-end
-  green, and the payload-fidelity lane green through the `E2BIG`
-  row.
+* **Probe lane:** the pinned remote suite green — all `t1`..`t8b`,
+  `tsig`, `p10`, `psn` (the display pins), the master end-to-end green
+  (including the child-stdin-close report's master side — the local
+  stdin closed and framing stopped on the report), and the
+  payload-fidelity lane green through the `E2BIG` row.
 * **Bootstrap lane:** the sandbox green — L1 (the fileless
   `(deleted)` assertion and the post-session diff), L2 (the length
   negative, 125), L3 (the shape).

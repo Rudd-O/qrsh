@@ -868,9 +868,10 @@ impl Session {
         log::master_debug("step Session enter");
         // --- the session loop (section 4.3.7):
         // the poll list re-shapes per wake — the TTY entry leaves it
-        // once the keyboard's close frame has been prepared, and
-        // while a frame is in flight (source exclusion, wire spec
-        // section 3.5.4); the channel is a POLLOUT entry while the outbound
+        // once the keyboard's close frame has been prepared or the
+        // child-stdin-close report (code 26, remote to master) has
+        // been honored, and while a frame is in flight (source
+        // exclusion, wire spec section 3.5.4); the channel is a POLLOUT entry while the outbound
         // slot is filled, and leaves the read side once the lane is
         // protocol-dead; the local sinks are POLLOUT entries while
         // their pending buffers are full (the flush).  No signal
@@ -1166,11 +1167,22 @@ impl Session {
                                 }
                             }
                         }
-                        // code 26 never reaches the master's channel
-                        // input — the parser's expected set rejects
-                        // it (the master's set is the child's output
-                        // lanes only)
-                        frame::SessionFrame::StdinClosed => {}
+                        // code 26, remote to master: the child closed
+                        // its own stdin while alive — close the local
+                        // stdin (fd 0) and stop framing: the keyboard
+                        // entry leaves the poll list with `kbd_live`.
+                        // Idempotent behind `kbd_live`: if the TTY EOF
+                        // fired too (both directions in one session)
+                        // the second close is a no-op — the parser's
+                        // lane monotonicity keeps the report to one
+                        // frame regardless
+                        frame::SessionFrame::StdinClosed => {
+                            if kbd_live {
+                                log::master_debug("child stdin closed, closing local stdin");
+                                procx::close(0);
+                                kbd_live = false;
+                            }
+                        }
                         // the keystroke data lane (code 23) never
                         // reaches the master's channel input — the
                         // parser's expected set rejects it (the

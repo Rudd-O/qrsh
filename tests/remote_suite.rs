@@ -446,6 +446,139 @@ fn t7b_stream0_close() {
     );
 }
 
+// T8: the child closes its own stdin while alive (the `exec 0<&-`
+// class).  The remote's child-stdin pipe goes HUP on the close
+// watch (slot [4], POLLHUP while nothing is pending), and the remote
+// reports the close to the master with the same frame the master
+// uses for its TTY EOF — code 26, remote to master, at most once
+// (the child-stdin-close report, wire spec section 3.5.2).  The
+// report leaves the child alive: the session runs on to the child's
+// own exit (P5, rc 0), and a keystroke framed after the close is
+// discarded (the sink is demoted — P9, never an error).  The report
+// must not precede the child's last line (`done`): it is owed at the
+// close, the last line leaves half a second later.  The report's
+// order against the `after` line is a same-wake race (the data read
+// on a wake prepares its frame before the close watch owes the
+// report) and is not asserted.
+#[test]
+fn t8_child_closes_its_stdin() {
+    let r = drive_remote(
+        basic(
+            &[
+                "bash",
+                "-c",
+                "read -r x; echo \"got:$x\"; exec 0<&-; echo after; sleep 0.5; echo done",
+            ],
+            vec![
+                Action::Io(0, b"hello\n".to_vec()),
+                Action::Sleep(s(0.3)),
+                Action::Io(0, b"second\n".to_vec()),
+                Action::Sleep(s(0.7)),
+                Action::Eof,
+            ],
+        ),
+    )
+    .expect("drive t8");
+    reply_ok(&r, "t8");
+    let (ret, frames) = frames_of(&r, "t8");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc,
+        0,
+        "the child's own exit must settle the session (P5), got {}",
+        r.rc
+    );
+    let s0 = streamed(&frames, 0);
+    assert!(
+        s0.windows(10).any(|w| w == b"got:hello\n"),
+        "the pre-close line must be delivered (stream 0 = {:?})",
+        String::from_utf8_lossy(&s0[..s0.len().min(128)])
+    );
+    assert!(
+        s0.windows(6).any(|w| w == b"after\n"),
+        "the child's output after the stdin close must still be relayed"
+    );
+    assert!(
+        s0.windows(5).any(|w| w == b"done\n"),
+        "the session must run on to the child's own exit"
+    );
+    assert!(
+        !s0.windows(7).any(|w| w == b"second\n"),
+        "a keystroke framed after the child's stdin close must be discarded, \
+         not delivered"
+    );
+    // exactly one child-stdin-close report (the stream-2 close, lane
+    // monotonicity), and it must leave before the child's last line
+    let report = frames.iter().filter(|f| f.stream == 2 && !f.active).count();
+    assert_eq!(
+        report, 1,
+        "exactly one stream-2 close (the report), got {report}"
+    );
+    let report_at = frames
+        .iter()
+        .position(|f| f.stream == 2 && !f.active)
+        .expect("the report above");
+    let done_at = frames
+        .iter()
+        .position(|f| f.active && f.stream == 0 && f.payload.windows(5).any(|w| w == b"done\n"))
+        .expect("a frame must carry `done`");
+    assert!(
+        report_at < done_at,
+        "the report must leave before the child's last line \
+         (report frame #{report_at}, the done frame #{done_at})"
+    );
+}
+
+// T8b: the same report owed through the P9 demotion — the pending
+// keyboard buffer is non-empty when the child closes its stdin, so
+// the child-stdin slot is writable (the flush) when the HUP lands
+// and the flush's write EPIPEs (the P9 arm: the sink is demoted, the
+// pending drops, the report is owed).  Two one-`MAX_MUX_READ` framed
+// bursts overflow the child-stdin pipe while the child's first
+// `sleep 0.3` holds it unread: the second burst parks in the pending
+// buffer, and the child's own close (not a channel event) is what
+// unblocks the session.  The child's own exit (P5) wins over the
+// channel EOF — rc 0.
+#[test]
+fn t8b_child_closes_stdin_with_pending_flush() {
+    let burst = vec![0u8; 64 * 1024 - 4]; // one MAX_MUX_READ
+    let r = drive_remote(
+        basic(
+            &["bash", "-c", "sleep 0.3; exec 0<&-; echo after; sleep 0.3"],
+            vec![
+                Action::Io(0, burst.clone()),
+                Action::Sleep(s(0.1)),
+                Action::Io(0, burst),
+                Action::Sleep(s(0.8)),
+                Action::Eof,
+            ],
+        ),
+    )
+    .expect("drive t8b");
+    reply_ok(&r, "t8b");
+    let (ret, frames) = frames_of(&r, "t8b");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc,
+        0,
+        "the child's own exit must win over the channel EOF (P5), got {}",
+        r.rc
+    );
+    let s0 = streamed(&frames, 0);
+    assert!(
+        s0.windows(6).any(|w| w == b"after\n"),
+        "the child's output after the stdin close must still be relayed \
+         (stream 0 = {:?})",
+        String::from_utf8_lossy(&s0[..s0.len().min(64)])
+    );
+    let report = frames.iter().filter(|f| f.stream == 2 && !f.active).count();
+    assert_eq!(
+        report,
+        1,
+        "exactly one stream-2 close (the report owed by the P9 demotion), got {report}"
+    );
+}
+
 // tsig: THE STATUS CONVENTION (spec section 4.7 status note; local
 // pin of T9/T13 without Qubes): a child that dies BY SIGNAL must be
 // reported to the caller as the shell convention 128+signum --

@@ -705,13 +705,17 @@ pub struct Frame {
 /// One 4-byte-header frame at the front of `b`, demuxed to the
 /// stream/active view of the remote's channel output (the master's
 /// channel input, expected set {24 `StdoutData`, 25 `StderrData`,
-/// 27 `StdoutClosed`, 28 `StderrClosed`}): 24 → stream 0 active,
-/// 25 → stream 1 active, 27 → stream 0 close, 28 → stream 1 close.
-/// `Whole` carries the frame and the bytes it consumed (4 for a close,
-/// 4 + len for data); `Partial` — the frame straddles the cut (the
-/// lenient parse stops there); `Violation` — a code outside the set,
-/// a close with a nonzero length, or a payload over the `SESSION_CAP`
-/// bound (the strict parse fails the drive).
+/// 26 `StdinClosed`, 27 `StdoutClosed`, 28 `StderrClosed`}):
+/// 24 → stream 0 active, 25 → stream 1 active, 26 → stream 2 close
+/// (the child-stdin-close report, wire spec section 3.5.2 — one
+/// meaning per direction; it can also stray in when the child's
+/// stdin read end closes on the child's own exit, the close/death
+/// race), 27 → stream 0 close, 28 → stream 1 close.  `Whole` carries
+/// the frame and the bytes it consumed (4 for a close, 4 + len for
+/// data); `Partial` — the frame straddles the cut (the lenient parse
+/// stops there); `Violation` — a code outside the set, a close with
+/// a nonzero length, or a payload over the `SESSION_CAP` bound (the
+/// strict parse fails the drive).
 enum OneFrame {
     Whole(Frame, usize),
     Partial,
@@ -725,11 +729,12 @@ fn one_frame(b: &[u8]) -> OneFrame {
     let (stream, active) = match b[0] {
         24 => (0, true), // StdoutData
         25 => (1, true), // StderrData
+        26 => (2, false), // StdinClosed — the child-stdin-close report
         27 => (0, false), // StdoutClosed
         28 => (1, false), // StderrClosed
         c => {
             return OneFrame::Violation(format!(
-                "code {c} is not a session frame (the remote sends 24/25/27/28)"
+                "code {c} is not a session frame (the remote sends 24/25/26/27/28)"
             ))
         }
     };

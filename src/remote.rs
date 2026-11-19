@@ -450,9 +450,34 @@ impl Session {
         // — P9) and by the channel-EOF settle (the frame discards,
         // wire spec section 3.5.4).
         let mut receiver: Option<KbdPending> = None;
+        // the child-stdin-close report is owed (wire spec section
+        // 3.5.2, code 26 remote to master): set by the HUP watch on
+        // the child's stdin and by the P9 demotion, consumed at the
+        // top of the wake while the outbound slot is empty — the
+        // child's own EOF on its stdin read end, reported to the
+        // master so the master can close its own stdin and stop
+        // framing
+        let mut child_stdin_report_pending = false;
 
         loop {
             log::remote_debug("Loop iteration");
+            // the child-stdin-close report (code 26, remote to
+            // master) prepares while the slot is empty — prepared
+            // before the list build, so this wake's drain branches
+            // are excluded by the filled slot (their `unreachable!`
+            // prepare-on-a-filled-slot guards stay whole) and the
+            // report's own advance slot [0] enters the list the same
+            // wake
+            if child_stdin_report_pending && death.is_none() && sender.empty() {
+                child_stdin_report_pending = false;
+                log::remote_debug("reporting child stdin close to master");
+                sender = match sender {
+                    frame::FrameWriter::Empty(e) => e.frame_stdin(frame::StdinClosed),
+                    frame::FrameWriter::InFlight(_) => {
+                        unreachable!("prepare on a filled slot — the source exclusion regressed")
+                    }
+                };
+            }
             // the poll list reshapes per wake — source exclusion (wire spec
             // section 3.5.4): the child's output sources enter it only
             // while the outbound slot is empty (the 0-or-1 sender holds
@@ -461,14 +486,20 @@ impl Session {
             // the channel out enters it as a POLLOUT entry while a
             // frame is in flight; the child's stdin enters it as a
             // POLLOUT entry while keyboard bytes are pending (the
-            // flush).  One entry per fd per wait: the same fd is
-            // never added twice (the slots below are one per fd).
-            // The slots are ordered as the branches below act on
-            // them.  Index ground:
+            // flush) or, with nothing pending while the sink is
+            // alive, as a POLLHUP entry (the close watch — every
+            // reader of the child's stdin gone, section 4.4.6).  One
+            // entry per fd per wait: the channel IN stays in the list
+            // in every state, and the child's stdin keeps its one
+            // entry with the event asked changing with the keyboard
+            // state (POLLOUT the flush, POLLHUP the close watch),
+            // never a second entry (the same fd twice is undefined
+            // under `poll`, section 4.4.6).  The slots are ordered as
+            // the branches below act on them.  Index ground:
             // [0]=channel out (POLLOUT, the in-flight advance),
             // [1]=child stdout, [2]=child stderr, [3]=death pipe,
-            // [4]=child stdin (POLLOUT, the flush), [5]=channel in —
-            // a `None` slot is one that left
+            // [4]=child stdin (POLLOUT the flush / POLLHUP the close
+            // watch), [5]=channel in — a `None` slot is one that left
             // the list on this wake; after `poll_wait`, each entry's
             // `ready` is the wake's branch bit at that index
             let mut list: [Option<procx::PollEntry>; 6] = [
@@ -501,11 +532,29 @@ impl Session {
                 // Check if the child has died.
                 Some(procx::PollEntry::readable(self.chld_rd)),
                 // We have something to write to the child stdin, so we
-                // will check if the child is accepting any input.
-                receiver.is_some().then(|| {
-                    log::remote_debug("Polling child stdin");
-                    procx::PollEntry::writable(self.child_stdin_w)
-                }),
+                // will check if the child is accepting any input —
+                // with nothing pending we still watch the pipe: the
+                // POLLHUP wake is every reader of the child's stdin
+                // being gone — the child closed its own stdin while
+                // alive — and it reports the close to the master
+                // (code 26, remote to master, at most once per lane;
+                // the lane leaves the list with the sink, wire spec
+                // section 3.5.2).  The master closes its own stdin on
+                // the report and stops framing.  The report frame is
+                // prepared at the top of the next wake while the
+                // outbound slot is empty.
+                receiver
+                    .is_some()
+                    .then(|| {
+                        log::remote_debug("Polling child stdin");
+                        procx::PollEntry::writable(self.child_stdin_w)
+                    })
+                    .or_else(|| {
+                        stdin_open.then(|| {
+                            log::remote_debug("Polling child stdin");
+                            procx::PollEntry::hup_only(self.child_stdin_w)
+                        })
+                    }),
                 // We must check if the server has sent us frames,
                 // or has closed the pipe.  We only check if the server
                 // has sent us frames when we don't have anything pending
@@ -721,12 +770,42 @@ impl Session {
                     Err(_) => {
                         // P9: the child's stdin died (the child — or
                         // every reader of it — is gone): the sink is
-                        // demoted, the pending drops with it
+                        // demoted, the pending drops with it; with
+                        // the death not remembered the child closed
+                        // its own stdin while alive — report it (the
+                        // master closes its own stdin on the 26)
                         log::remote_debug("child stdin dead");
                         procx::close(self.child_stdin_w);
                         stdin_open = false;
+                        child_stdin_report_pending = true;
                     }
                 }
+            }
+
+            // (3c) child-stdin close watch — the HUP-only wake on the
+            // child's stdin with nothing pending: every reader of the
+            // child's stdin is gone while the child lives (the child
+            // closed its own stdin read end — `exec 0<&-`): close the
+            // sink, owe the report (prepared at the top of the next
+            // wake, wire spec section 3.5.2).  The entry's own event
+            // disambiguates it from the flush state: the writable
+            // entry (pending bytes) is the (3b) flush's, and a
+            // writable entry that wakes on the HUP resolves there as
+            // the P9 demotion instead.  The death branch runs first
+            // on the same wake: a close coinciding with the child's
+            // exit is the death's own (the P5 status wins, the
+            // report is owed to no one)
+            if !channel_dead
+                && death.is_none()
+                && stdin_open
+                && list[4].is_some_and(|e| {
+                    e.ready && matches!(e.event, procx::Event::HupOnly)
+                })
+            {
+                log::remote_debug("child closed its stdin");
+                procx::close(self.child_stdin_w);
+                stdin_open = false;
+                child_stdin_report_pending = true;
             }
 
             // (4) channel input — last.  Read even while a frame is

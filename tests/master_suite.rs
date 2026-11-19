@@ -482,3 +482,110 @@ fn m7_bidirectional_echo_16mib() {
         }
     }
 }
+
+/// M8: the child-stdin-close report up the chain (wire spec section
+/// 3.5.2, code 26 remote to master).  The child closes its own stdin
+/// while alive (`exec 0<&-`); the remote reports it; the master must
+/// close its own stdin (fd 0) and stop framing — after that, a write
+/// to the master's keyboard pipe EPIPEs (the Rust runtime ignores
+/// SIGPIPE, so `write_all` is a `BrokenPipe` error), and a keystroke
+/// after the close never reaches the child.  The session runs on to
+/// the child's own exit (rc 0).
+#[test]
+fn m8_child_closes_its_stdin() {
+    use std::io::{Read, Write};
+    use std::os::unix::io::AsRawFd;
+    let lane = lane();
+    let mut m = start_master(
+        Some(&lane),
+        &[binary().to_string()],
+        &[],
+        "fakevm",
+        &[
+            "bash",
+            "-c",
+            "read -r x; echo \"got:$x\"; exec 0<&-; sleep 0.5; echo after",
+        ],
+        &[],
+        Some(b"hello\n".as_slice()),
+        true, // keep_stdin: the case closes nothing — the master must
+              // close its own fd 0 on the report
+    );
+    let mut out_pipe = m.child.stdout.take().expect("stdout pipe");
+    let err_pipe = m.child.stderr.take().expect("stderr pipe");
+    let de = drain_thread(err_pipe, Duration::ZERO);
+    // read until the child's post-close line: by then the master has
+    // seen the report and closed its own stdin (the report is owed at
+    // the child's `exec 0<&-`, half a second before this line)
+    let mut out = Vec::new();
+    let end = Instant::now() + s(30.0);
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut pfd = [libc::pollfd {
+            fd: out_pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let r = unsafe { libc::poll(pfd.as_mut_ptr(), 1, 100) };
+        assert!(r >= 0, "M8: poll fault: {}", std::io::Error::last_os_error());
+        if r > 0 {
+            match out_pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break, // the sink ended / the master died
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.windows(6).any(|w| w == b"after\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        if Instant::now() >= end {
+            panic!(
+                "M8: the child's post-close line never arrived \
+                 (lane={} out={:?})",
+                lane.display(),
+                String::from_utf8_lossy(&out[..out.len().min(128)])
+            );
+        }
+    }
+    // the master's fd 0 is closed now: a further write to the
+    // keyboard EPIPEs — the master must have closed it on the report
+    match m.stdin.as_mut().expect("the keyboard was closed").write_all(b"second\n") {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        other => panic!(
+            "M8: the master must have closed its stdin on the report, \
+             got {other:?} (lane={})",
+            lane.display()
+        ),
+    }
+    // drain the rest and settle on the child's status
+    let mut rest = [0u8; 4096];
+    loop {
+        match out_pipe.read(&mut rest) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&rest[..n]),
+            Err(_) => break,
+        }
+    }
+    let status = m.child.wait().expect("reap master");
+    let err = de.join().unwrap_or_default();
+    let rc = status_code(&status);
+    assert_eq!(
+        rc,
+        0,
+        "M8: the child's own exit must settle the session (lane={} err={})",
+        lane.display(),
+        String::from_utf8_lossy(&err)
+    );
+    assert!(
+        out.windows(10).any(|w| w == b"got:hello\n"),
+        "M8: the pre-close line must be relayed (out={:?})",
+        String::from_utf8_lossy(&out[..out.len().min(128)])
+    );
+    assert!(
+        !out.windows(7).any(|w| w == b"second\n"),
+        "M8: a keystroke after the child's stdin close must never reach the \
+         child (out={:?})",
+        String::from_utf8_lossy(&out[..out.len().min(128)])
+    );
+}
