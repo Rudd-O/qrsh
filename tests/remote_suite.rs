@@ -191,14 +191,16 @@ fn t1_streams_and_closes() {
     }
 }
 
-// T2: the stream-1 lane is gone (the signal removal, §4.3.6): a
-// stream-1 data frame at the remote is discarded silently, never a
-// signal delivery  --  the injected frame is the retired signal-relay
-// frame (u16-BE signum), and if the
-// remote delivered it the trap would write GOTINT to stderr.  The
-// channel-EOF end (rc 124) is intact.  The command's leading
-// `echo $$` is this case's own pid probe for the orphan tidy below
-// (ordinary child stderr on stream 1, not the discarded inbound lane).
+// T2: the stream-1 lane is gone (the signal removal, §4.3.6) — the
+// remote's channel input takes only the keyboard lane
+// ({StdinData, StdinClosed}); an out-of-set frame (here the injected
+// StdoutData probe, the retired signal-relay frame's successor) fails
+// the read as a protocol error and the remote settles the
+// defensive-default 124 (Exit codes.md) — never a signal delivery: if
+// the frame had been delivered the trap would write GOTINT to
+// stderr.  The command's leading `echo $$` is this case's own pid
+// probe for the orphan tidy below (ordinary child stderr on stream 1,
+// not the rejected inbound frame).
 #[test]
 fn t2_inbound_stream1_discarded() {
     let cmd = [
@@ -210,7 +212,7 @@ fn t2_inbound_stream1_discarded() {
         &cmd,
         vec![
             Action::Sleep(s(0.5)),
-            Action::Io(1, vec![0, 2]), // stream 1: the relay frame
+            Action::Io(1, vec![0, 2]), // the out-of-set probe frame
             Action::Sleep(s(1.0)),
             Action::Eof,
         ],
@@ -219,12 +221,16 @@ fn t2_inbound_stream1_discarded() {
     reply_ok(&r, "t2");
     let (ret, frames) = frames_of(&r, "t2");
     assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
-    assert_eq!(r.rc, 124, "channel-EOF path must return 124, got {}", r.rc);
+    assert_eq!(
+        r.rc, 124,
+        "the out-of-set frame must settle the defensive default, got {}",
+        r.rc
+    );
     assert!(
         !streamed(&frames, 1).windows(7).any(|w| w == b"GOTINT\n"),
-        "inbound stream-1 frame must be discarded, not delivered"
+        "the out-of-set frame must fail the read, not be delivered"
     );
-    // tidy the orphan: the loop outlives the channel-EOF by design
+    // tidy the orphan: the loop outlives the protocol error by design
     // (spec 9.2 -- the remote never kills its child); its pid is the
     // `echo $$` probe line on stream 1 -- the loop never execs, so
     // its settled and spawned cmdlines are the same
@@ -340,6 +346,56 @@ fn t6_chunking() {
         20000,
         "frame loss over {} bytes",
         payload.len()
+    );
+}
+
+// t6b: keyboard back-pressure (the F1 regression test).  The child never
+// reads its stdin, so two framed bursts of one `MAX_MUX_READ` each
+// (131064 B total) overflow the child-stdin pipe (65536 B).  The
+// remote's keyboard sink is `O_NONBLOCK` from spawn, so the overflow
+// waits in the pending buffer and leaves on the `child_stdin_w`
+// POLLOUT wake — the loop never blocks in the write, and the channel is
+// read only on HUP while the buffer is full (the read-side hold).  With the
+// child still alive, the channel EOF (the `Eof` action) settles P6
+// -> 124, dropping the pending with the settle.  The blocking
+// `write_all` shape this replaces would have blocked in the second
+// burst's write until the child's `sleep 5` ended, then settled P5
+// with the child's status 0 — so `rc == 124` (and the prompt dt) is
+// what the pending-flush fix must produce.
+#[test]
+fn t6b_keyboard_backpressure() {
+    let burst = vec![0u8; 64 * 1024 - 4]; // one MAX_MUX_READ
+    let r = drive_remote(basic(
+        &["bash", "-c", "echo hello; sleep 5"],
+        vec![
+            Action::Io(0, burst.clone()),
+            Action::Sleep(s(0.5)),
+            Action::Io(0, burst),
+            Action::Sleep(s(0.5)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t6b");
+    reply_ok(&r, "t6b");
+    let (ret, frames) = frames_of(&r, "t6b");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc, 124,
+        "channel EOF with the child alive must settle P6 (124), got {} \
+         (the blocking-write regression settles P5 with the child's 0)",
+        r.rc
+    );
+    assert!(
+        r.dt < 3.0,
+        "the P6 settle must be prompt, not waiting on the child's `sleep 5`: {:.2} s",
+        r.dt
+    );
+    let s0 = streamed(&frames, 0);
+    assert!(
+        s0.windows(6).any(|w| w == b"hello\n"),
+        "the child's stdout must still be relayed while the keyboard \
+         is back-pressured (stream 0 = {:?})",
+        String::from_utf8_lossy(&s0[..s0.len().min(64)])
     );
 }
 

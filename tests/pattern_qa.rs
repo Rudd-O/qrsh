@@ -15,16 +15,14 @@
 //!
 //!   required (exactly, at the named places):
 //!       poll(2)            one call pattern, reachable on both ends
-//!       waitpid(WNOHANG)   6 call sites: remote -- defensive post-fork
-//!                          + the P5 death branch; master -- defensive
-//!                          post-fork + confirmation early death + P17
-//!                          + P18 closeout (spec section 5.3)
+//!       waitpid(WNOHANG)   7 call sites, split 2 (remote) / 5 (master)
 //!       blocking waitpid   1, at the master P18 closeout
 //!       sigaction(SIGCHLD) one per end (the death pipe), wiring
 //!                          singular
 //!       setsid()           1, the remote child boot
 //!       setpgid(0, 0)      1, the master's qrexec spawn
-//!       writev             1, in the send_frame path
+//!       writev             0 — retired by the session port (the
+//!                          incremental sender is write_some-driven)
 //!       prctl(PR_SET_NAME) 2, one per end
 //!       unsafe blocks      all in src/procx.rs (containment)
 //!
@@ -341,20 +339,25 @@ fn setpgid_self_one() {
 }
 
 #[test]
-fn writev_syscall_one() {
+fn writev_syscall_none() {
+    // retired by the session port: the session was `writev`'s only
+    // user; the incremental sender is `write_some`-driven (port design
+    // section 4.4/4.6) — zero call sites anywhere, comments included
     let f = files();
     let n = count(f, "libc::writev(", true);
-    assert_eq!(n, 1, "required   libc::writev(          == 1 — got {n}");
+    assert_eq!(n, 0, "required   libc::writev(          == 0 (retired) — got {n}");
 }
 
 #[test]
-fn writev_all_one_call() {
+fn writev_all_none() {
+    // retired by the session port: `send_frame` (the `writev_all`
+    // call-site) is gone with the legacy 8-byte header; the session's
+    // channel frames leave by the 0-or-1 incremental sender
     let f = files();
-    let total = count(f, "writev_all(", true);
+    let n = count(f, "writev_all(", true);
     assert_eq!(
-        total - 1,
-        1,
-        "required   writev_all call        == 1 (send_frame) — got {total}"
+        n, 0,
+        "required   writev_all call        == 0 (retired) — got {n}"
     );
 }
 

@@ -66,3 +66,9 @@ hosts need the glibc-static archives.
   journal is unreadable; same for the Qubes matrix without a host.
 - Per-case watchdog in the driver: 30 s — it guards the driver against
   hang-regressions, it is not a session-speed bound.
+
+## Prose style guide
+
+* Forbidden terminology: "gate", "pin".
+* Code comments and documentation language must be short, eschew metaphors
+  instead using literal language, and always unambiguous.

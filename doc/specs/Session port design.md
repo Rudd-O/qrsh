@@ -41,7 +41,7 @@ completion. The session is a `poll` loop that must never block (D5). The
 session therefore cannot reuse the boot decoder or the boot's blocking
 sends as-is. Instead it gets a **well-typed incremental frame** — a
 parser that reads a frame across wakes (inbound) and a sender that writes
-a frame across wakes (outbound) — each gated by `poll` so it never
+a frame across wakes (outbound) — each driven by `poll` so it never
 blocks the loop. The invariant that makes this clean: **the loop carries
 at most one frame in flight per direction** (§4.5).
 
@@ -52,7 +52,7 @@ The motive is two-fold, and the second is the load-bearing one:
   straight `match` on named variants, not a manual header parse.
 - **Transmission (write side):** the current **blocking** sends carry a
   latent **mutual-write-block** — both ends stuck writing while neither
-  reads (§4.4). An incremental, `poll`-gated send removes it by
+  reads (§4.4). An incremental, `poll`-driven send removes it by
   interleaving reads and writes on each side. This is a *correctness*
   win, not a performance one.
 
@@ -138,7 +138,7 @@ branch. The transport column stays (§6), gaining `write_some`.
 This is the finding that shapes the implementation, and the place the
 settled decisions live. The session's I/O — both directions — is
 **incremental**: a frame is read (inbound) or written (outbound) across
-wakes, `poll`-gated, never blocking the loop.
+wakes, `poll`-driven, never blocking the loop.
 
 ### 4.1 Why the boot `TLVFrame::decode` and the boot's `try_write` can't serve the session
 
@@ -157,7 +157,7 @@ The session needs the opposite on every axis:
 
 | | boot `TLVFrame` | session needs |
 |---|---|---|
-| byte source | the **fd** (drives its own `read_some`s) | a `poll`-gated read, one chunk per wake |
+| byte source | the **fd** (drives its own `read_some`s) | a `poll`-driven read, one chunk per wake |
 | drive | **blocking** to frame-completion | **wake-driven**: take what's present, defer the rest |
 | position | **known**: the code byte *must* match, else error | **a fixed per-fd *set***: any member, any order, repeatedly |
 | count | exactly **one** frame | **many** frames over the session's life |
@@ -179,8 +179,9 @@ This contrasts the legacy `FrameAcc`, which could hold *N* complete
 frames plus one partial in its buffer at once. The 0-or-1 shape is what
 makes the rest of the design small and safe (§4.5).
 
-**Source gating (flow control).** The outbound lane gates the *source* of
-the channel frames. The master does **not** poll its own stdin for more
+**Source exclusion (flow control).** The outbound lane excludes the
+*source* of the channel frames from the poll list while a frame is in
+flight. The master does **not** poll its own stdin for more
 data until the packet it last read has finished writing to the remote as
 a frame; the remote does **not** poll its child's stdout/stderr while a
 frame in the master's direction is being written. Concretely: data read
@@ -189,17 +190,20 @@ is excluded from the poll list while that frame is in flight; the
 channel enters the poll list (POLLOUT) only while a frame is queued.
 
 The point is to keep the back-pressure in the kernel, not in qrsh
-memory. Without the gate, the master would read and buffer ever more
+memory. Without the exclusion, the master would read and buffer ever more
 keystrokes locally while the remote has not finished reading the frame it
 is holding; on the remote, polling the child's stdout/stderr while a
 frame is in flight would pull data out of the pipes faster than the
-channel drains and buffer it locally. With the gate, while a frame is in
+channel drains and buffer it locally. With the exclusion, while a frame is in
 flight the child blocks in `write(2)` once the pipe buffer fills (bounded,
 kernel-managed) and the master's terminal accumulates in the line
 discipline — so qrsh's own local buffering is bounded to the in-flight
-frame's payload, at most `MAX_MUX_READ`.
+frame's payload, at most `MAX_MUX_READ` (plus — added after the port,
+for the local sinks — the bounded pending buffers: about two frames
+each, the queue bound of the sinks' read-side hold; main spec
+§4.3.7/§4.4.6, wire spec §3.5.4).
 
-The gate bounds the read, and hence the prepared frame: any data read
+The exclusion bounds the read, and hence the prepared frame: any data read
 after `poll` is capped at `MAX_MUX_READ` on both sides (the `read_some`
 scratch — §5's length-field note), so a prepared frame never exceeds
 `4 + MAX_MUX_READ` bytes.
@@ -210,7 +214,7 @@ The inbound frame is a **type** that reads itself across wakes. On a
 `poll`-ready channel (POLLIN):
 
 1. read a chunk with `read_some` (`procx.rs:102` — the one blocking
-   `read`, gated by `poll` so it never stalls);
+   `read`, run only on a `poll`-ready channel, so it never stalls);
 2. the parser reads the **code byte** and **selects the frame type** —
    one of the fd's *current* expected set (§5; the set shrinks as lanes
    close, below); on a code outside the set it fails the read with the
@@ -307,7 +311,7 @@ outbound frame is a **type** holding the frame bytes and a send
   concatenated into a `Vec` (one allocation per frame, simplest) or
   header-then-payload (two writes, no allocation).
 
-Because each side **interleaves** `poll`-gated reads and writes — write a
+Because each side **interleaves** `poll`-driven reads and writes — write a
 chunk → read (drain the other direction) → write a chunk → … — neither
 buffer ever fills enough to block the other. The mutual-write-block is
 gone.
@@ -334,17 +338,17 @@ small and safe:
 
 | Decision | Alternative considered | Motive |
 |---|---|---|
-| **Incremental I/O model, both directions** (well-typed parser + sender, `poll`-gated) | reuse the boot `TLVFrame::decode`/`try_write`; or a byte-source `decode_bytes` + re-pointed `FrameAcc::pop` | read: non-blocking + position-independent + legible; write: **avoids the mutual-write-block** (§4.4). The boot's blocking/position-based decode and blocking `try_write` are the wrong shape for a `poll` loop. |
+| **Incremental I/O model, both directions** (well-typed parser + sender, `poll`-driven) | reuse the boot `TLVFrame::decode`/`try_write`; or a byte-source `decode_bytes` + re-pointed `FrameAcc::pop` | read: non-blocking + position-independent + legible; write: **avoids the mutual-write-block** (§4.4). The boot's blocking/position-based decode and blocking `try_write` are the wrong shape for a `poll` loop. |
 | **0-or-1 frame in flight per direction** | `FrameAcc`-style buffer (N complete + 1 partial) | tiny, well-typed state; the framing is a *type*, not a byte fiddle; "no human mistakes" when editing (§4.5) |
-| **Source gating: do not poll the source fd while an outbound frame is in flight; cap the source read at `MAX_MUX_READ`** | keep polling the source and buffer the read locally (the legacy shape) | bounds qrsh's local buffering to the in-flight frame; the back-pressure stays in the kernel (the child blocks on a full pipe, the master's terminal in the line discipline) instead of accumulating ever more data locally while the peer has not finished reading the frame in flight; the read cap keeps the prepared frame bounded (§4.2) |
+| **Source exclusion: do not poll the source fd while an outbound frame is in flight; cap the source read at `MAX_MUX_READ`** | keep polling the source and buffer the read locally (the legacy shape) | bounds qrsh's local buffering to the in-flight frame; the back-pressure stays in the kernel (the child blocks on a full pipe, the master's terminal in the line discipline) instead of accumulating ever more data locally while the peer has not finished reading the frame in flight; the read cap keeps the prepared frame bounded (§4.2) |
 | **6 direction-specific session codes (23–28)** | stream-in-payload (2 codes); stream-specific 4 codes (`Data0`/`Data1`/`Close0`/`Close1`) | each code has one meaning and the type name matches it — the "well-typed, no confusion" goal (§4.5); each receiver's fixed set is disjoint; a no-payload `*Closed` cannot carry a stream in a body it has (§5) |
 | **Retire `writev`** | keep `writev` for header+payload atomicity | the B6 tear class is **moot** for an incremental receiver (it waits for the rest of a partial frame by construction); the session was `writev`'s only user |
-| **New `procx::write_some`** | reuse `write_all` (partial-write loop) | `write_all` blocks to completion — exactly the blocking that causes the mutual-write-block; `write_some` is a single `poll`-gated write |
+| **New `procx::write_some`** | reuse `write_all` (partial-write loop) | `write_all` blocks to completion — exactly the blocking that causes the mutual-write-block; `write_some` is a single `poll`-driven write |
 | **Length cap at the select step + EOF-mid-frame discard** | none (trust the sender) | the sender is trusted (self-delivery), but channel *corruption* and mid-frame *EOF* are real; both are cheap, one-place defenses (§4.3) |
 | **Lane monotonicity: a close is once-and-final; the expected set shrinks on close** | fixed expected set (accept or silently drop post-close traffic) | the wire guarantees each close is emitted exactly once, and it ends its lane — a correct peer never sends data after a close or re-closes — so a post-close frame is corruption/bug, and is caught cheaply by the same "expect one of N" construction, now stateful (§4.3); a violation is a protocol error |
-| **`MAX_MUX_READ` as the single session bound** | per-frame / per-read bounds | one knob that bounds the read scratch, the max frame payload, the length cap, and the source-read cap (so a prepared frame is bounded, §4.2); the *value* is deferred to perf/memory tuning |
+| **`MAX_MUX_READ` as the single session bound** | per-frame / per-read bounds | one knob that bounds the read scratch, the max frame payload, the length cap, and the source-read cap (so a prepared frame is bounded, §4.2); the *value* settled after the port at `64 * 1024 - 4` — a framed read (`4 + MAX_MUX_READ` = 65536) fits one default pipe, which is what bounds the channel frame's bounded block (the peer's drain, or `EPIPE` on a dead peer; wire spec §3.1) |
 | **Type-safe send path (later)** | none | make a blocking send *unreachable* in the session loop by mistake — the same "well-typed, no human mistakes" property as the parser |
-| **Rewrite wire spec §3.5.4 in full (all four bullets)** | keep the section as-is | the section *formalizes the legacy machinery*: the `writev` atomicity bullet retires with `writev` (the tear class is moot, §4.6); the accumulator bullet ("a whole frame exists before any header decode") is not an independent wire invariant (the wire is bytes — it does not care how you decode) and is replaced by the **incremental discipline** (0-or-1 in flight, `poll`-gated read/write, over-read cap, length cap, EOF-mid-frame discard, source gating), which preserves the safety property it guarded (never act on a partial frame); the close no-op bullet (repeatedly-arriving closes and data-after-close are no-ops, never errors) is **tightened** to **lane monotonicity** (a close is once-and-final; a violation is a protocol error) — a deliberate behavior change, recorded §4.3; the one-writer-per-fd bullet is kept unchanged (still true of the single-threaded loops, D5) |
+| **Rewrite wire spec §3.5.4 in full (all four bullets)** | keep the section as-is | the section *formalizes the legacy machinery*: the `writev` atomicity bullet retires with `writev` (the tear class is moot, §4.6); the accumulator bullet ("a whole frame exists before any header decode") is not an independent wire invariant (the wire is bytes — it does not care how you decode) and is replaced by the **incremental discipline** (0-or-1 in flight, `poll`-driven read/write, over-read cap, length cap, EOF-mid-frame discard, source exclusion), which preserves the safety property it guarded (never act on a partial frame); the close no-op bullet (repeatedly-arriving closes and data-after-close are no-ops, never errors) is **tightened** to **lane monotonicity** (a close is once-and-final; a violation is a protocol error) — a deliberate behavior change, recorded §4.3; the one-writer-per-fd bullet is kept unchanged (still true of the single-threaded loops, D5) |
 
 ---
 
@@ -453,8 +457,8 @@ because they are the design substrate, not incidental framing:
 
 - **`poll_wait`** — the single `poll(2)` call pattern (D2). QA:
   `poll_syscall_single` (`pattern_qa.rs:247`) and the two "reachable"
-  checks. The session *is* the poll loop. It now gates **both**
-  directions: POLLIN for the parser, POLLOUT for the sender — and the
+  checks. The session *is* the poll loop. It now conditions **both**
+  directions on `poll` readiness: POLLIN for the parser, POLLOUT for the sender — and the
   source fds (the master's stdin; the remote's child stdout/stderr) enter
   the list only while the outbound slot is empty (§4.2).
 - **`read_some`** — the one blocking `read(2)` primitive. Channel, child
@@ -465,12 +469,15 @@ because they are the design substrate, not incidental framing:
 - **`write_some` (new)** — the write analog of `read_some`: a single
   `write(2)` (EINTR re-write) returning the byte count, no
   partial-write loop. The session's **channel frame** writes use it
-  (`poll`-gated by POLLOUT, §4.4).
-- **`write_all`** — the one `write(2)` partial-write loop. It remains for
-  the **local sinks** (the master's child-output → stdout/saved-stderr,
-  the remote's keyboard → child stdin) and for the **boot** delivery +
-  handshake. Those are the final destination or a single-lane exchange,
-  so blocking there is local flow control, not a channel concern.
+  (on the `POLLOUT` wake, §4.4).
+- **`write_all`** — the one `write(2)` partial-write loop. It remains
+  only for the **boot** delivery + handshake (and the log's dgram
+  write). The **local sinks** (the master's child-output →
+  stdout/saved-stderr, the remote's keyboard → child stdin) moved off
+  it: they are `poll`-driven non-blocking pending writes on
+  `write_some` (main spec §4.3.7/§4.4.6, wire spec §3.5.4) — a full
+  sink pipe must never block the loop, and the blocking wait on a full
+  sink is exactly the regression the pending buffers remove.
 - **`close`** — per-sink demotion (P9/P15), the close-frame sink close
   (P7/P16), and the stream-drop on EOF.
 - **`waitpid_nb` / `waitpid_block`** — the reaping sites. QA:
@@ -492,11 +499,11 @@ addition of `write_some` and the retirement of `writev`.
 |---|---|---|
 | **`procx.rs`** | Add `write_some` (single `write(2)`, EINTR re-write, returns byte count) — the write analog of `read_some` | `src/procx.rs` (next to `read_some` `:102`) |
 | **`frame.rs`** | Add the 6 session `TLVFrame`s (+ 6 `TLVFrameCode` variants + the `u8`/`TryFrom<u8>` mappings); add the **incremental parser** (code → select → length → payload, 0-or-1 state) and the **incremental sender** (frame bytes + offset, `write_some`-driven); add the `SessionFrame` dispatcher; add the length cap, EOF-mid-frame discard, and the **stateful expected set** (lane monotonicity, §4.3); **retire** `Frame`, `header`, `parse_header`, `FrameAcc`, `send_frame`, and `writev_all`/`writev` | `src/frame.rs` |
-| **`impl Session` (both)** | Replace `FrameAcc` + `send_frame` with the 0-or-1 incremental parser/sender; the dispatch is a `match` over `SessionFrame`; **gate the source poll on the outbound slot being empty and cap source reads at `MAX_MUX_READ`** (§4.2); keep the branch order (D3) and the per-sink demotion (P9/P10/P15) exactly as-is; the close-driven sink close (P7/P16) is kept, but its legacy tolerance of repeated/post-close frames moves from call-site no-ops to the parser's protocol error (lane monotonicity, §4.3); the local sinks stay on `write_all` | `src/master.rs` (`Session::finish` `:799`, `sink_write` `:1008`), `src/remote.rs` (`Session::finish` `:343`) |
+| **`impl Session` (both)** | Replace `FrameAcc` + `send_frame` with the 0-or-1 incremental parser/sender; the dispatch is a `match` over `SessionFrame`; **keep the source out of the poll list while the outbound slot is filled, and cap source reads at `MAX_MUX_READ`** (§4.2); keep the branch order (D3) and the per-sink demotion (P9/P10/P15) exactly as-is; the close-driven sink close (P7/P16) is kept, but its legacy tolerance of repeated/post-close frames moves from call-site no-ops to the parser's protocol error (lane monotonicity, §4.3); the local sinks move off `write_all` to `poll`-driven non-blocking pending writes (`O_NONBLOCK` sinks, a bounded pending buffer, the `POLLOUT` flush, the deferred close, and the channel's read-side hold while the pending is non-empty — main spec §4.3.7/§4.4.6) | `src/master.rs` (`Session::finish`), `src/remote.rs` (`Session::finish`) |
 | **QA invariants** | `writev_syscall_one` (`pattern_qa.rs:344`) and `writev_all_one_call` (`:351`) → **retire** (the session is the only `writev` user; post-port `writev` is unused). `poll`/`waitpid`/`setsid`/`setpgid`/`unsafe`-containment counts are **unchanged**. Optionally add a "session frames are `TLVFrame`s / the session has no `writev` and no blocking frame write" assertion | `tests/pattern_qa.rs`; `Main specification.md` §5.3 |
 | **Test harness codec** | Re-implement `frame`, `demux_frames`, `split_confirmation`, `split_lenient`, `streamed`, `has_close` for the 4-byte header (the harness *encodes* session frames, so it lays `code + 3-byte length + payload`). `spawn_report_head` is **unchanged** (the spawn report is already a `TLVFrame`). The harness must byte-match the crate or the whole local suite (t1–t7b, tsig, p10, psn, L1–L3) goes red | `tests/common/mod.rs:666–802`; consumers in `remote_suite.rs`, `payload_fidelity.rs`, `master_suite.rs` |
 | **Fake proxy** | **Unaffected** — it consumes the helper *line* + boot bytes; it never touches the session frames | `tests/fake_proxy/bin.rs` |
-| **Specs** | `Wire protocol.md` §3.1 (constants — `PACKLEN`/`!HbIx` retire, the 4-byte header and codes 23–28), §3.5 (header, code numbering, and **§3.5.4 rewritten in full**: the `writev` atomicity bullet retires with `writev`; the accumulator bullet ("a whole frame exists before any header decode") is replaced by the **incremental discipline** (0-or-1 in flight, `poll`-gated read/write, over-read cap, length cap, EOF-mid-frame discard, source gating (flow control)); the close no-op bullet ("repeatedly-arriving close frames (or data after a close) … are no-ops, never errors") is **tightened** to **lane monotonicity** (a close is once-and-final; a violation is a protocol error — a deliberate behavior change); the one-writer-per-fd bullet is kept), the sequence diagram (steps 7–12, plus the intro note "only from step 7 on does the channel carry the 8-byte-header multiplex frames"). `Main specification.md` §2.1, §2.4, §2.5 (the P1–P4, P7, P8, P10–P13, P15, P16, P18 rows — the `writev` references, the accumulator wording, and the close no-op → protocol-error discipline), §5.3 (the `writev` row → retired; add the `write_some` note). `README.md` stream-honoring description. `Exit codes.md` is **untouched by the port** (no exit status changes); it enters only when the deferred protocol-error handling (§10) settles | `Main specification.md`, `Wire protocol.md`, `README.md` |
+| **Specs** | `Wire protocol.md` §3.1 (constants — `PACKLEN`/`!HbIx` retire, the 4-byte header and codes 23–28), §3.5 (header, code numbering, and **§3.5.4 rewritten in full**: the `writev` atomicity bullet retires with `writev`; the accumulator bullet ("a whole frame exists before any header decode") is replaced by the **incremental discipline** (0-or-1 in flight, `poll`-driven read/write, over-read cap, length cap, EOF-mid-frame discard, source exclusion (flow control)); the close no-op bullet ("repeatedly-arriving close frames (or data after a close) … are no-ops, never errors") is **tightened** to **lane monotonicity** (a close is once-and-final; a violation is a protocol error — a deliberate behavior change); the one-writer-per-fd bullet is kept), the sequence diagram (steps 7–12, plus the intro note "only from step 7 on does the channel carry the 8-byte-header multiplex frames"). `Main specification.md` §2.1, §2.4, §2.5 (the P1–P4, P7, P8, P10–P13, P15, P16, P18 rows — the `writev` references, the accumulator wording, and the close no-op → protocol-error discipline), §5.3 (the `writev` row → retired; add the `write_some` note). `README.md` stream-honoring description. `Exit codes.md` is **untouched by the port** (no exit status changes); it enters only when the deferred protocol-error handling (§10) settles | `Main specification.md`, `Wire protocol.md`, `README.md` |
 
 The harness is *outside* the QA scan (`tests/` is excluded,
 `pattern_qa.rs:7`), so re-writing its codec is *permitted* — but it is a
@@ -522,7 +529,7 @@ Consequences:
   mix within a session. The port can land in one change without a
   migration story.
 - **The only residual is the probe corpus.** The `--exe` override
-  (§4.3.2) lets a test pin a fixed artifact. A test that pairs a new
+  (§4.3.2) lets a test choose a fixed artifact. A test that pairs a new
   master with a *stale* `--exe` corpus (built before the port) would
   misframe on the first session frame. That is a **test-harness** concern
   (rebuild the corpus from the current tree, which `make client`
@@ -592,10 +599,13 @@ stage where possible:
 
 ## 10. Open / deferred
 
-- **`MAX_MUX_READ` value.** Deferred to a separate perf/memory tuning.
-  The design only needs the *knob* to exist and to be the single constant
-  that bounds the read scratch, the max frame payload, the length cap,
-  and the source-read cap (§4.6); the value is not decided here.
+- **`MAX_MUX_READ` value.** Settled after the port: `64 * 1024 - 4`
+  (wire spec §3.1).  A framed read (`4 + MAX_MUX_READ` = 65536) fits
+  one default pipe, which is what bounds the `poll`-driven channel
+  frame's bounded block — the peer's drain of the pipe's pre-existing
+  contents, or `EPIPE` on a dead peer.  The knob remains the single
+  constant that bounds the read scratch, the max frame payload, the
+  length cap, and the source-read cap (§4.6).
 - **Protocol-error handling.** Both sides detect an out-of-set frame —
   a post-close data/close frame (lane monotonicity, §4.3) or an unknown
   code — and fail the read as a protocol error. *How* each side handles
