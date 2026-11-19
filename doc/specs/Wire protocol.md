@@ -2,8 +2,8 @@
 
 Status: **normative**. This document specifies the wire between the two
 roles of `qrsh` — the exact byte stream on the channel: the boot lane,
-the command handshake, the spawn report, and the session's multiplex
-frames. It is the program's protocol specification, extracted from
+the command handshake, the spawn report, and the session frames — all
+`TLVFrame`s, one 4-byte header, one code namespace (§3.1). It is the program's protocol specification, extracted from
 `Main specification.md` (same directory); that document's section 3 is
 a pointer to this file. The sections below keep the `§3.x` numbering
 the main specification uses, so the `§3.x` references throughout the
@@ -24,7 +24,7 @@ traffic; the notes beside the lifelines are each end's own work.
 Steps 1–2 are unframed boot bytes; steps 3–6 are the control frames —
 one raw code byte each, except `ExecRequest` and `SpawnFault`, which
 carry a 3-byte BE length before their payload; only from step 7 on does
-the channel carry the 8-byte-header multiplex frames of §3.5.
+the channel carry the session's 4-byte-header `TLVFrame`s of §3.5.
 
 ```
   MASTER (calling VM)                        REMOTE (called VM)
@@ -60,24 +60,30 @@ the channel carry the 8-byte-header multiplex frames of §3.5.
   │◄─6  SpawnConfirmation (21) or SpawnFault (22) + payload───│
           fault payload: 3-byte-BE len, u16-BE code + msg (≤ 1 KiB)
   │                                                           │
-  │═════════════session: multiplex frames (§3.5)══════════════│
-  │──7  data frame: stream 0, active (keystrokes)────────────►│
+  │═════════════session: TLV frames (§3.5)════════════════════│
+  │──7  StdinData — code 23 (keystrokes)─────────────────────►│
                       → the child stdin
-  │◄─8  data frame: stream 0, active (child stdout)───────────│
+  │◄─8  StdoutData — code 24 (child stdout)───────────────────│
                       <- the master local stdout
-  │◄─9  data frame: stream 1, active (child stderr)───────────│
+  │◄─9  StderrData — code 25 (child stderr)───────────────────│
                       <- the master saved stderr
     (one read ≤ MAX_MUX_READ per wake; chunks straddle frames)
   │                                                           │
-  │──10  close frame: stream 0 (the TTY EOF)─────────────────►│
+  │──10  StdinClosed — code 26 (the TTY EOF)─────────────────►│
                       → close the child stdin (once)
-  │◄─11  close frame: stream 0 (the child stdout EOF)─────────│
+  │◄─11  StdinClosed — code 26 (the child closed its stdin)───│
+                      <- the master close(0), stops framing
+  │◄─12  StdoutClosed — code 27 (child stdout EOF)────────────│
                       <- the master close(1)
-  │◄─12  close frame: stream 1 (the child stderr EOF)─────────│
+  │──13  StdoutClosed — code 27 (local stdout sink dead)──────│
+                      → close the child stdout read end
+  │◄─14  StderrClosed — code 28 (child stderr EOF)────────────│
                       <- the master close(saved stderr)
+  │──15  StderrClosed — code 28 (saved-stderr sink dead)──────│
+                      → close the child stderr read end
   │                                                           │
   │════════════════════════════end════════════════════════════│
-  │◄─13  channel EOF (the remote returned the child's rc)─────│
+  │◄─16  channel EOF (the remote returned the child's rc)─────│
     the proxy exits rc (the qrexec convention)
     the master returns rc (its single closeout)
 ```
@@ -150,37 +156,69 @@ Step by step:
    report's code; a missing report — an EOF before the frame
    completes, a wrong code byte, a length-check refusal, a truncated
    payload — settles **125** (§3.4).
-7. **Keystroke frames (master → remote).** Stream 0, active: the
-   user's keystrokes, read from the master's TTY only on a poll-ready
-   TTY, framed in the 8-byte header (`!HbIx`: stream `u16` BE,
-   `active` byte, payload length `u32` BE, one pad byte) with the
-   payload, header + payload leaving in one `writev`. The remote
-   writes them to the child's stdin. Each read on either end is
-   bounded by `MAX_MUX_READ`; reception is the frame accumulator — a
-   whole frame exists before any header decode (§3.5).
-8. **stdout frames (remote → master).** Stream 0, active: the
+7. **Keystroke frames (master → remote).** `StdinData` (code `23`):
+   the user's keystrokes, read from the master's TTY only on a
+   poll-ready TTY — and only while the outbound slot is empty (the
+   0-or-1 increment, §3.5.4) — framed in the 4-byte header (code +
+   3-byte BE length) with the payload. The remote writes them to the
+   child's stdin. Each read on either end is bounded by
+   `MAX_MUX_READ`; reception is the incremental parser — a frame is
+   read across wakes, never more than its declared length, and exists
+   whole before it is dispatched (§3.5).
+8. **stdout frames (remote → master).** `StdoutData` (code `24`): the
    child's stdout, to the master's local stdout (§3.5).
-9. **stderr frames (remote → master).** Stream 1, active: the
-   child's stderr, to the master's saved stderr. No stream-1 traffic
-   ever crosses master → remote — no signal lane exists on the
-   channel; an inbound stream-1 frame is discarded silently
+9. **stderr frames (remote → master).** `StderrData` (code `25`): the
+   child's stderr, to the master's saved stderr. Each direction is a
+   separate byte stream with its own code set (the master's channel
+   input carries `24/25/26/27/28`, the remote's carries
+   `23/26/27/28`): a code
+   outside the receiver's expected set — including any frame on a
+   lane already closed — fails the read as a protocol error
    (§3.5.2).
-10. **Stream-0 close, master → remote.** The master's TTY EOF
-    (Ctrl-D / hangup) emits the stream-0 close frame (8-byte header,
-    `active = 0`, no payload) at most once, and the TTY leaves the
-    poll list; the remote closes the child's stdin on it — the
-    child's processes see EOF on their own standard input (§3.5.1).
-11. **Stream-0 close, remote → master.** The child's stdout EOF: the
-    remote closes its read end, drops the stream, and emits the close
-    frame once; the master honors it with `close(1)` — its own stdout
-    is the write side of the caller's pipeline, so a downstream
-    `| program` sees EOF the moment the remote child's stdout closes
-    (§3.5.1).
-12. **Stream-1 close, remote → master.** The child's stderr EOF: the
-    same on the master's saved-stderr sink. A close frame is sent at
-    most once per stream, and no data frame follows it; repeats (and
-    data after close) are no-ops, never errors (§3.5.1, §3.5.4).
-13. **End.** The child dies: the death pipe wakes the remote's loop,
+10. **Stdin close, master → remote.** The master's TTY EOF
+    (Ctrl-D / hangup) emits the no-payload `StdinClosed` frame (code
+    `26`) at most once, and the TTY leaves the poll list; the remote
+    closes the child's stdin on it — the child's processes see EOF
+    on their own standard input (§3.5.1).
+11. **Stdin close, remote → master.** The child's own stdin read
+    end goes away while the child lives — every reader of the
+    child's stdin pipe is gone (the child closed its own fd 0, or
+    its last grand-child reader is down): the remote closes its
+    write end, drops the lane, and emits the no-payload
+    `StdinClosed` frame (code `26`) once — the same code as the TTY
+    EOF, one meaning per direction (§3.5.2); the master honors it
+    with `close(0)` and stops framing keystrokes — its own keyboard
+    is dead for the rest of the session, and a TTY EOF that fires
+    later in the same session is a no-op (main spec §4.3.7).
+12. **Stdout close, remote → master.** The child's stdout EOF: the
+    remote closes its read end, drops the lane, and emits the
+    no-payload `StdoutClosed` frame (code `27`) once; the master
+    honors it with `close(1)` — its own stdout is the write side of
+    the caller's pipeline, so a downstream `| program` sees EOF the
+    moment the remote child's stdout closes (§3.5.1).
+13. **Stdout close, master → remote.** The master's local stdout
+     sink died (its flush `EPIPE` — main spec §4.3.7, P15): the
+     master emits the no-payload `StdoutClosed` frame (code `27`)
+     exactly once — the same code as the child's stdout EOF, one
+     meaning per direction (§3.5.2).  The remote closes the
+     child's stdout read end on it: the child's next write
+     `EPIPE`s and ends it with `SIGPIPE`, as a local pipeline ends
+     its writer.  No close frame goes back on the lane — the master
+     already knows; if the report wins the race against the
+     child's stdout EOF, the remote's lane simply never EOFs.
+14. **Stderr close, remote → master.** The child's stderr EOF: the
+    same on the master's saved-stderr sink — the no-payload
+    `StderrClosed` frame (code `28`). A close is once-and-final for
+    its lane (lane monotonicity, §3.5.2): the parser's expected set
+    shrinks with it, so a repeat — or any data on the closed lane —
+    fails the read as a protocol error, never a no-op (§3.5.1,
+    §3.5.4).
+15. **Stderr close, master → remote.** The master's saved-stderr
+     sink died: the same report on the child's stderr read end —
+     the no-payload `StderrClosed` frame (code `28`), exactly once
+     (the mechanics of step 13, one meaning per direction,
+     §3.5.2).
+16. **End.** The child dies: the death pipe wakes the remote's loop,
     one non-blocking `waitpid` takes the status, the remote returns
     it — the channel's read ends die with the process, and the
     channel goes EOF. The proxy exits with the session status (the
@@ -204,9 +242,8 @@ session frames (§3.5).
 
 | Constant | Value | Role |
 |---|---|---|
-| `MAX_MUX_READ` | `128 * 1024` | one `read()` scratch bound per end; the receiver accumulates before any header decode |
-| `PACKLEN` | `8` | the frame header width |
-| header format | `!HbIx` | stream `u16` BE, active `i8`, payload length `u32` BE, one pad byte |
+| `MAX_MUX_READ` | `64 * 1024 - 4` | one `read()` scratch bound per end — and the session's single length bound: the max frame payload, the length cap at the parser's select step, and the source-read cap (§3.5.4).  Sized so a framed read (`4 + MAX_MUX_READ` = 65536) fits one default pipe: a `poll`-driven frame write on the channel can never wedge behind more than the pipe's own contents, so its bounded block (the peer's drain) always resolves, or ends in `EPIPE` on a dead peer |
+| header format | `code (1B) + length (3B BE)` | every channel frame — boot (codes 17–22, §3.3/§3.4) and session (codes 23–28, §3.5) shares the one 4-byte header; the length represents up to `0xFFFFFF`, far above every payload cap |
 | unframed residue shape (§3.2.3) | `!H` + `!I` | retval, then message length; `6 + len(msg)` bytes total — the boot script's fault residue, scraped at the delivery position (§4.3.4 item 3) |
 | `MAX_CMD_BLOCK` | `0x400_000` (4 MiB) | the `ExecRequest` frame's command block length cap (the length check, §3.3); the length passes at `≤` |
 | `MAX_SPAWN_FAULT` | `0x400` (1 KiB) | the `SpawnFault` frame's payload cap (the 2-byte code head + the message); the declared length passes at `≤`, and the check fires before any payload byte is allocated (§3.4) |
@@ -448,55 +485,154 @@ the read is the one-of-two:
   service did not report", including the row-4 non-covered edges
   (§3.2.3) where the calling terminal gets the shell's stderr detail.
 
-### 3.5 Multiplex frames
+### 3.5 Session frames
+
+The session is the channel's only post-spawn traffic, and it rides the
+same 4-byte header as the handshake and the spawn report (§3.1) — one
+frame family, one code namespace, the whole channel.
 
 #### 3.5.1 The header
 
-Eight bytes, `!HbIx`: stream number `n` (`u16` big-endian), the `active`
-flag (one byte, `1 = data`, `0 = "close your sink n"`), payload length
-`ln` (`u32` big-endian), one pad byte (zero on the wire).
+Four bytes: `code (1B)` + `length (3B BE)` + `payload`.
 
-* `active = 1` ⇒ exactly `ln` payload bytes follow;
-* `active = 0` ⇒ no payload — a **close frame**: the consumer closes —
-  and drops — sink `n`. A close frame is sent **at most once per
-  stream**, and no data frame follows it on that stream.
+* `length > 0` ⇒ exactly `length` payload bytes follow;
+* `length = 0` ⇒ no payload — a **close frame**: the consumer closes —
+  and drops — the lane the code names. A close frame is sent
+  **at most once per lane**, and no data frame follows it on that
+  lane (lane monotonicity, §3.5.2).
 
-#### 3.5.2 Stream numbering
+#### 3.5.2 Direction-specific codes
 
-| Direction | Stream 0 | Stream 1 |
-|---|---|---|
-| master → remote | user keyboard (the TTY) | **not used** — no signal lane crosses the channel (§4.6); an inbound stream-1 frame is discarded silently |
-| remote → master | child **stdout** | child **stderr** |
+The frame type is **direction-specific**: each code has exactly one
+meaning per direction, and each direction is a separate byte stream
+(the master's proxy in/out, the remote's `0`/`1`), so each receiver
+sees a fixed, disjoint subset of the codes — the demux at each end is
+by code.  Codes `26`, `27`, and `28` each travel both ways, with a
+different meaning in each direction: the master's `StdinClosed` is its
+TTY EOF, the remote's `StdinClosed` is the report that the child
+closed its own stdin; the remote's `StdoutClosed`/`StderrClosed` are
+the child's stdout/stderr EOF, the master's are the reports that its
+local sinks died (its local stdout, its saved stderr) — on which the
+remote closes the child's matching read end, so the child's next
+write `EPIPE`s (local pipe semantics, steps 13/15).
 
-Unknown stream numbers are dropped silently at the demux.
+| Code | Frame | Direction | Payload |
+|---|---|---|---|
+| `23` | `StdinData` | master → remote | keystroke bytes (child stdin) |
+| `24` | `StdoutData` | remote → master | the child's stdout bytes |
+| `25` | `StderrData` | remote → master | the child's stderr bytes |
+| `26` | `StdinClosed` | both — one meaning per direction | none — the TTY EOF (master → remote); the child closed its own stdin (remote → master) |
+| `27` | `StdoutClosed` | both — one meaning per direction | none — the child's stdout EOF (remote → master); the master's local stdout sink died (master → remote) |
+| `28` | `StderrClosed` | both — one meaning per direction | none — the child's stderr EOF (remote → master); the master's saved-stderr sink died (master → remote) |
+
+No signal lane crosses the channel (main spec §4.3.6): the child's
+data codes (`24/25`) flow remote → master only, and the keyboard code
+(`23`) flows master → remote only.  Each receiver's parser starts at
+its full set — the master's channel input at `{24, 25, 26, 27, 28}`
+(the `26` lane is close-only: a report, with no data frame of its
+own), the remote's at `{23, 26, 27, 28}` (the `27`/`28` lanes are
+close-only too: the master's local-sink-death reports, with no data
+frame of their own) — and the sets are **stateful**: a close frame
+drops its lane's codes (the data code and the close code itself) from
+the set, and a code outside the current set fails the read as a
+**protocol error**.
+
+**Lane monotonicity (protocol invariant).** Each close frame is
+emitted at most once and is final for its lane: on the master,
+`StdoutClosed` is never followed by `StdoutData` or `StdoutClosed`,
+`StderrClosed` is never followed by `StderrData` or `StderrClosed`,
+and the child-stdin-close report (`StdinClosed`) is never followed by
+another `StdinClosed`; on the remote, `StdinClosed` is never followed
+by `StdinData` or `StdinClosed`, and each sink-death report
+(`StdoutClosed`, `StderrClosed`) is final on its own lane too.  The
+lanes are independent — a close on one never constrains the other.
+A correct peer never violates this — the remote emits `StdoutClosed`
+and `StderrClosed` exactly once, on their source's EOF, and the
+child-stdin-close report exactly once, on the child's stdin EOF; the
+master emits `StdinClosed` exactly once, on TTY EOF, and each
+sink-death report exactly once, on its sink's death (the demotion
+fires once, behind the sink's liveness flag, main spec §4.3.7 P15) —
+so the stateful set guards channel corruption and bugs, in the same
+spirit as the length cap (§3.5.4).
 
 #### 3.5.3 Byte-level examples
 
-Master sending one keystroke `\n` (stream 0):
+The master sending one keystroke `\n` (`StdinData`, code `23` = `0x17`):
 
 ```
-00 00 | 01 | 00 00 00 00 01 | 00 | 0a
-  !H   !b     !I            !x   payload
+17 | 00 00 01 | 0a
+  code  length   payload
 ```
 
-Stream-0 close frame: `00 00 | 00 | 00 00 00 00 00 | 00`
+The TTY EOF (`StdinClosed`, code `26` = `0x1a`, master → remote):
+`1a | 00 00 00` — the child-stdin-close report (remote → master) is
+the identical frame on the reverse direction
 
-#### 3.5.4 Framing rules (mandatory)
+The remote sending `Hello\n` as `StdoutData` (code `24` = `0x18`):
 
-* **Header + payload leave in one `writev`**, with a partial-write loop.
-  A close frame is an 8-byte header written whole. A failed write may
-  never tear the header from its payload.
-* **Reception is the frame accumulator**, never "read 8 bytes, then read
-  `ln`": one `poll` wake plus one `read(MAX_MUX_READ)` may free any
-  number of bytes, possibly straddling frame boundaries; a whole frame
-  exists before any header decode.
-* **Repeatedly-arriving close frames** (or data after a close) for the
-  same stream are **no-ops, never errors**; the discipline is enforced by
-  the call sites, which carry the live-set, exactly once per stream.
-* **One writer per fd, enforced by construction:** every outgoing edge on
-  each end (channel write, child stdin, local sinks) is touched by
-  exactly one code path per wake — the loops are single-threaded by
-  construction (D5).
+```
+18 | 00 00 06 | 48 65 6c 6c 6f 0a
+```
+
+#### 3.5.4 Framing discipline (mandatory)
+
+* **0-or-1 in flight per direction.** The loop carries at most one
+  inbound frame (the parser mid-assembly: code read? length read? how
+  much payload in?) and at most one outbound frame (the sender
+  mid-write: how many bytes out?). Reads and writes are `poll`-driven —
+  the source fds (the master's TTY; the remote's child
+  stdout/stderr) enter the poll list only while the outbound slot is
+  empty, and the channel enters it as a writability entry only while
+  a frame is in flight — and a frame is never acted on until it is
+  whole: the parser hands out a completed frame, and the sender
+  clears its slot only when the last byte is out.
+* **Source reads are capped at `MAX_MUX_READ`**, so the frame they
+  prepare is at most `4 + MAX_MUX_READ` bytes — one default pipe full
+  (65536).  The pipe-fit is what bounds the channel frame's own
+  bounded block: a `poll`-driven write of a pipe-bounded frame on a
+  blocking fd can only wait for the peer to drain the pipe's
+  pre-existing contents (never more), so it always resolves — or ends
+  in `EPIPE` on a dead peer.  While a frame is in flight the
+  back-pressure stays in the kernel (the child blocks on a full pipe;
+  the master's terminal in the line discipline) — the source exclusion above is
+  the flow control.
+* **The local sinks are `poll`-driven non-blocking writes.** The
+  remote's child-stdin write end and the master's two local sinks are
+  `O_NONBLOCK`; their bytes leave on the sink's `POLLOUT` wake from a
+  bounded pending buffer, so a full sink pipe never blocks the loop.
+  A `*Closed` frame is **deferred** until the pending bytes are out
+  (the reader sees the data, then the EOF); a sink `EPIPE` demotes the
+  sink (close + drop the pending, continue — never fatal); and while a
+  sink's pending buffer is full the channel is **out of the read
+  side** (a live channel with data is indistinguishable from HUP at
+  the `poll` level — reading it while the sinks are full would grow
+  the buffer unbounded, and a HUP'd channel is ready on every
+  `poll`, so reading it then would busy-wake the loop).  The tail —
+  the close frames and the EOF — waits in the channel pipe (its own
+  contents bound it) and is read on the wake after the pending has
+  drained: the sinks' own `POLLOUT` entries keep the loop awake
+  meanwhile, so the EOF is never missed.  While the remote's
+  child-stdin pending buffer is empty and the child lives, the same
+  entry asks for HUP only — every reader of the child's stdin gone —
+  and the close is reported to the master as code `26` (remote →
+  master, §3.5.2); one poll entry per fd per wait, the event asked
+  changing with the pending state (main spec §4.4.6).
+* **Over-read cap.** The parser reads the payload *only as much as is
+  present*, never more than the declared length — a `read` of
+  `remaining` returns at most `remaining`, so one chunk cannot spill
+  into the next frame.
+* **Length cap at the select step.** The length is first seen when the
+  frame type is selected; a length above `MAX_MUX_READ` — like any
+  code outside the expected set — fails the read as a protocol error
+  before any payload byte is read.
+* **EOF mid-frame discards the frame.** If the channel goes EOF with a
+  frame in progress (header read, payload partial), the half-frame is
+  dropped and the session settles on its end path — nothing is ever
+  acted on from a partial frame.
+* **One writer per fd, enforced by construction:** every outgoing
+  edge on each end (channel write, child stdin, local sinks) is
+  touched by exactly one code path per wake — the loops are
+  single-threaded by construction (D5).
 
 ### 3.6 Length integrity
 

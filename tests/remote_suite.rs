@@ -191,14 +191,16 @@ fn t1_streams_and_closes() {
     }
 }
 
-// T2: the stream-1 lane is gone (the signal removal, §4.3.6): a
-// stream-1 data frame at the remote is discarded silently, never a
-// signal delivery  --  the injected frame is the retired signal-relay
-// frame (u16-BE signum), and if the
-// remote delivered it the trap would write GOTINT to stderr.  The
-// channel-EOF end (rc 124) is intact.  The command's leading
-// `echo $$` is this case's own pid probe for the orphan tidy below
-// (ordinary child stderr on stream 1, not the discarded inbound lane).
+// T2: the stream-1 lane is gone (the signal removal, §4.3.6) — the
+// remote's channel input takes only the keyboard lane
+// ({StdinData, StdinClosed}); an out-of-set frame (here the injected
+// StdoutData probe, the retired signal-relay frame's successor) fails
+// the read as a protocol error and the remote settles the
+// defensive-default 124 (Exit codes.md) — never a signal delivery: if
+// the frame had been delivered the trap would write GOTINT to
+// stderr.  The command's leading `echo $$` is this case's own pid
+// probe for the orphan tidy below (ordinary child stderr on stream 1,
+// not the rejected inbound frame).
 #[test]
 fn t2_inbound_stream1_discarded() {
     let cmd = [
@@ -210,7 +212,7 @@ fn t2_inbound_stream1_discarded() {
         &cmd,
         vec![
             Action::Sleep(s(0.5)),
-            Action::Io(1, vec![0, 2]), // stream 1: the relay frame
+            Action::Io(1, vec![0, 2]), // the out-of-set probe frame
             Action::Sleep(s(1.0)),
             Action::Eof,
         ],
@@ -219,12 +221,16 @@ fn t2_inbound_stream1_discarded() {
     reply_ok(&r, "t2");
     let (ret, frames) = frames_of(&r, "t2");
     assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
-    assert_eq!(r.rc, 124, "channel-EOF path must return 124, got {}", r.rc);
+    assert_eq!(
+        r.rc, 124,
+        "the out-of-set frame must settle the defensive default, got {}",
+        r.rc
+    );
     assert!(
         !streamed(&frames, 1).windows(7).any(|w| w == b"GOTINT\n"),
-        "inbound stream-1 frame must be discarded, not delivered"
+        "the out-of-set frame must fail the read, not be delivered"
     );
-    // tidy the orphan: the loop outlives the channel-EOF by design
+    // tidy the orphan: the loop outlives the protocol error by design
     // (spec 9.2 -- the remote never kills its child); its pid is the
     // `echo $$` probe line on stream 1 -- the loop never execs, so
     // its settled and spawned cmdlines are the same
@@ -343,6 +349,62 @@ fn t6_chunking() {
     );
 }
 
+// t6b: keyboard back-pressure (the F1 regression test).  The child never
+// reads its stdin, so two framed bursts of one `MAX_MUX_READ` each
+// (131064 B total) overflow the child-stdin pipe (65536 B).  The
+// remote's keyboard sink is `O_NONBLOCK` from spawn, so the overflow
+// waits in the pending buffer and leaves on the `child_stdin_w`
+// POLLOUT wake — the loop never blocks in the write, and the channel is
+// read only on HUP while the buffer is full (the read-side hold).  With the
+// child still alive, the channel EOF (the `Eof` action) settles P6
+// -> 124, dropping the pending with the settle.  The blocking
+// `write_all` shape this replaces would have blocked in the second
+// burst's write until the child's `sleep 20` ended, then settled P5
+// with the child's status 0 — so `rc == 124` (and the dt under 15 s)
+// is what the pending-flush fix must produce.  The child sleeps 20 s
+// on purpose: the driver's burst-2 write (and the `Eof` close after
+// it) completes only when the remote has consumed the whole of
+// burst-1, so a multi-second scheduling delay under load pushes the
+// close back; with a shorter sleep that delay lands the close after
+// the child's death, and the P5 settle it produces is indistinguishable
+// from the blocking-write regression this test guards.
+#[test]
+fn t6b_keyboard_backpressure() {
+    let burst = vec![0u8; 64 * 1024 - 4]; // one MAX_MUX_READ
+    let r = drive_remote(basic(
+        &["bash", "-c", "echo hello; sleep 20"],
+        vec![
+            Action::Io(0, burst.clone()),
+            Action::Sleep(s(0.5)),
+            Action::Io(0, burst),
+            Action::Sleep(s(0.5)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t6b");
+    reply_ok(&r, "t6b");
+    let (ret, frames) = frames_of(&r, "t6b");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc, 124,
+        "channel EOF with the child alive must settle P6 (124), got {} \
+         (the blocking-write regression settles P5 with the child's 0)",
+        r.rc
+    );
+    assert!(
+        r.dt < 15.0,
+        "the P6 settle must be prompt, not waiting on the child's `sleep 20`: {:.2} s",
+        r.dt
+    );
+    let s0 = streamed(&frames, 0);
+    assert!(
+        s0.windows(6).any(|w| w == b"hello\n"),
+        "the child's stdout must still be relayed while the keyboard \
+         is back-pressured (stream 0 = {:?})",
+        String::from_utf8_lossy(&s0[..s0.len().min(64)])
+    );
+}
+
 // T7: spawn failure  --  the confirmation carries the code, not the
 // process exit (which is 0 and irrelevant to the master)
 #[test]
@@ -387,6 +449,249 @@ fn t7b_stream0_close() {
     assert!(
         streamed(&frames, 0).windows(5).any(|w| w == b"data\n"),
         "cat echo missing"
+    );
+}
+
+// T8: the child closes its own stdin while alive (the `exec 0<&-`
+// class).  The remote's child-stdin pipe goes HUP on the close
+// watch (slot [4], POLLHUP while nothing is pending), and the remote
+// reports the close to the master with the same frame the master
+// uses for its TTY EOF — code 26, remote to master, at most once
+// (the child-stdin-close report, wire spec section 3.5.2).  The
+// report leaves the child alive: the session runs on to the child's
+// own exit (P5, rc 0), and a keystroke framed after the close is
+// discarded (the sink is demoted — P9, never an error).  The report
+// must not precede the child's last line (`done`): it is owed at the
+// close, the last line leaves half a second later.  The report's
+// order against the `after` line is a same-wake race (the data read
+// on a wake prepares its frame before the close watch owes the
+// report) and is not asserted.
+#[test]
+fn t8_child_closes_its_stdin() {
+    let r = drive_remote(
+        basic(
+            &[
+                "bash",
+                "-c",
+                "read -r x; echo \"got:$x\"; exec 0<&-; echo after; sleep 0.5; echo done",
+            ],
+            vec![
+                Action::Io(0, b"hello\n".to_vec()),
+                Action::Sleep(s(0.3)),
+                Action::Io(0, b"second\n".to_vec()),
+                Action::Sleep(s(0.7)),
+                Action::Eof,
+            ],
+        ),
+    )
+    .expect("drive t8");
+    reply_ok(&r, "t8");
+    let (ret, frames) = frames_of(&r, "t8");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc,
+        0,
+        "the child's own exit must settle the session (P5), got {}",
+        r.rc
+    );
+    let s0 = streamed(&frames, 0);
+    assert!(
+        s0.windows(10).any(|w| w == b"got:hello\n"),
+        "the pre-close line must be delivered (stream 0 = {:?})",
+        String::from_utf8_lossy(&s0[..s0.len().min(128)])
+    );
+    assert!(
+        s0.windows(6).any(|w| w == b"after\n"),
+        "the child's output after the stdin close must still be relayed"
+    );
+    assert!(
+        s0.windows(5).any(|w| w == b"done\n"),
+        "the session must run on to the child's own exit"
+    );
+    assert!(
+        !s0.windows(7).any(|w| w == b"second\n"),
+        "a keystroke framed after the child's stdin close must be discarded, \
+         not delivered"
+    );
+    // exactly one child-stdin-close report (the stream-2 close, lane
+    // monotonicity), and it must leave before the child's last line
+    let report = frames.iter().filter(|f| f.stream == 2 && !f.active).count();
+    assert_eq!(
+        report, 1,
+        "exactly one stream-2 close (the report), got {report}"
+    );
+    let report_at = frames
+        .iter()
+        .position(|f| f.stream == 2 && !f.active)
+        .expect("the report above");
+    let done_at = frames
+        .iter()
+        .position(|f| f.active && f.stream == 0 && f.payload.windows(5).any(|w| w == b"done\n"))
+        .expect("a frame must carry `done`");
+    assert!(
+        report_at < done_at,
+        "the report must leave before the child's last line \
+         (report frame #{report_at}, the done frame #{done_at})"
+    );
+}
+
+// T8b: the same report owed through the P9 demotion — the pending
+// keyboard buffer is non-empty when the child closes its stdin, so
+// the child-stdin slot is writable (the flush) when the HUP lands
+// and the flush's write EPIPEs (the P9 arm: the sink is demoted, the
+// pending drops, the report is owed).  Two one-`MAX_MUX_READ` framed
+// bursts overflow the child-stdin pipe while the child's first
+// `sleep 0.3` holds it unread: the second burst parks in the pending
+// buffer, and the child's own close (not a channel event) is what
+// unblocks the session.  The child's own exit (P5) wins over the
+// channel EOF — rc 0.
+#[test]
+fn t8b_child_closes_stdin_with_pending_flush() {
+    let burst = vec![0u8; 64 * 1024 - 4]; // one MAX_MUX_READ
+    let r = drive_remote(
+        basic(
+            &["bash", "-c", "sleep 0.3; exec 0<&-; echo after; sleep 0.3"],
+            vec![
+                Action::Io(0, burst.clone()),
+                Action::Sleep(s(0.1)),
+                Action::Io(0, burst),
+                Action::Sleep(s(0.8)),
+                Action::Eof,
+            ],
+        ),
+    )
+    .expect("drive t8b");
+    reply_ok(&r, "t8b");
+    let (ret, frames) = frames_of(&r, "t8b");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc,
+        0,
+        "the child's own exit must win over the channel EOF (P5), got {}",
+        r.rc
+    );
+    let s0 = streamed(&frames, 0);
+    assert!(
+        s0.windows(6).any(|w| w == b"after\n"),
+        "the child's output after the stdin close must still be relayed \
+         (stream 0 = {:?})",
+        String::from_utf8_lossy(&s0[..s0.len().min(64)])
+    );
+    let report = frames.iter().filter(|f| f.stream == 2 && !f.active).count();
+    assert_eq!(
+        report,
+        1,
+        "exactly one stream-2 close (the report owed by the P9 demotion), got {report}"
+    );
+}
+
+// T9: the sink-death report, the stdout half (wire spec section
+// 3.5.2, code 27, master to remote).  The driver's stream-0 close
+// frame is the master's local-stdout-death report: the remote closes
+// the child's stdout read end, and the child's next write EPIPEs
+// (SIGPIPE — local pipe semantics, the master's reader being gone).
+// The session settles on the child's status 128+13 (141) — promptly,
+// not after the loop's remaining rounds.  No stream-0 close frame
+// comes back: the lane's read end was closed by the remote on the
+// report, never EOF'd, so the remote's own EOF path (the only sender
+// of that close) never fires; the master already knew.
+#[test]
+fn t9_stdout_sink_death_report() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "while :; do echo line; sleep 0.1; done"],
+        vec![
+            Action::Sleep(s(0.5)),
+            Action::Close(1), // stream-0 close = code 27, the sink-0 report
+            Action::Sleep(s(1.0)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t9");
+    reply_ok(&r, "t9");
+    let (ret, frames) = frames_of(&r, "t9");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc,
+        141,
+        "the child's next write must EPIPE (SIGPIPE, 128+13 = 141) \
+         once the sink is dead, got {}",
+        r.rc
+    );
+    assert!(
+        r.dt < 2.0,
+        "the session must end promptly after the sink death, not relay \
+         until who knows when: {:.2} s",
+        r.dt
+    );
+    // the relay stops at the sink's death: only the lines already
+    // in flight when the close landed (0.5 s of 0.1-s rounds) — the
+    // loop's remaining rounds never happen
+    let s0 = streamed(&frames, 0);
+    let lines = s0.windows(5).filter(|w| *w == b"line\n").count();
+    assert!(
+        (1..20).contains(&lines),
+        "the relay must be bounded by the sink's death (lines = {lines}, \
+         stream 0 = {:?})",
+        String::from_utf8_lossy(&s0[..s0.len().min(128)])
+    );
+    assert!(
+        !has_close(&frames, 0),
+        "a stream-0 close must not come back (the master already knew)"
+    );
+}
+
+// T9b: the sink-death report, the stderr half (wire spec section
+// 3.5.2, code 28, master to remote).  The driver's stream-1 close
+// frame is the master's saved-stderr-death report: the remote closes
+// the child's stderr read end, the child's next write EPIPEs
+// (SIGPIPE, 141), and the session settles on the child's status.
+// The child's stdout pipe still EOFs on the child's death, so the
+// stream-0 close comes back from the remote's own EOF path — no
+// stream-1 close does: that lane's read end was closed by the
+// report, never EOF'd.
+#[test]
+fn t9b_stderr_sink_death_report() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "while :; do echo err >&2; sleep 0.1; done"],
+        vec![
+            Action::Sleep(s(0.5)),
+            Action::Close(2), // stream-1 close = code 28, the sink-1 report
+            Action::Sleep(s(1.0)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t9b");
+    reply_ok(&r, "t9b");
+    let (ret, frames) = frames_of(&r, "t9b");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc,
+        141,
+        "the child's next stderr write must EPIPE (SIGPIPE, \
+         128+13 = 141) once the sink is dead, got {}",
+        r.rc
+    );
+    assert!(
+        r.dt < 2.0,
+        "the session must end promptly after the sink death: {:.2} s",
+        r.dt
+    );
+    let s1 = streamed(&frames, 1);
+    let lines = s1.windows(4).filter(|w| *w == b"err\n").count();
+    assert!(
+        (1..20).contains(&lines),
+        "the relay must be bounded by the sink's death (lines = {lines}, \
+         stream 1 = {:?})",
+        String::from_utf8_lossy(&s1[..s1.len().min(128)])
+    );
+    assert!(
+        has_close(&frames, 0),
+        "the child's stdout must EOF on its death and close from the \
+         remote's own path"
+    );
+    assert!(
+        !has_close(&frames, 1),
+        "a stream-1 close must not come back (the master already knew)"
     );
 }
 

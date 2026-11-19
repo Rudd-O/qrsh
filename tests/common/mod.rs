@@ -661,22 +661,117 @@ pub fn uid() -> u32 {
 // section 3.3 handshake)
 // ------------------------------------------------------------------
 
-/// One `!HbIx` frame (wire spec section 3.5.1): stream u16 BE, active i8,
-/// payload len u32 BE, one pad byte.
+/// One session frame in the unified 4-byte header form (wire spec
+/// section 3.5): `code (1B) + length (3B BE) + payload`.  The harness
+/// writes the master→remote direction (the remote's channel input,
+/// expected set {23 `StdinData`, 26 `StdinClosed`, 27
+/// `StdoutClosed`, 28 `StderrClosed`}): stream 0 → `StdinData` (23)
+/// data / `StdinClosed` (26) close; the stream 1 and 2 data codes
+/// (24 `StdoutData`, 25 `StderrData`) are the out-of-set probe class
+/// — the child's output only ever flows remote to master, so the
+/// remote's parser rejects them as a protocol error; stream 1 close
+/// → `StdoutClosed` (27, the master sink-0-death report), stream 2
+/// close → `StderrClosed` (28, the master sink-1-death report).
+/// Close frames are exactly `[code, 0, 0, 0]`.
 pub fn frame(stream: u16, active: bool, payload: &[u8]) -> Vec<u8> {
-    let mut b = Vec::new();
-    b.extend_from_slice(&stream.to_be_bytes());
-    b.push(if active { 1 } else { 0 });
-    b.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    b.push(0); // the 8th header byte (pad)
+    let code: u8 = match (stream, active) {
+        (0, true) => 23, // StdinData
+        (1, true) => 24, // StdoutData — the out-of-set probe
+        (2, true) => 25, // StderrData — the out-of-set probe
+        (0, false) => 26, // StdinClosed
+        (1, false) => 27, // StdoutClosed — the sink-0-death report
+        (2, false) => 28, // StderrClosed — the sink-1-death report
+        _ => panic!("harness frame: only streams 0..2"),
+    };
+    if !active {
+        return vec![code, 0, 0, 0];
+    }
+    let l = payload.len() as u32;
+    let mut b = vec![code, (l >> 16) as u8, (l >> 8) as u8, l as u8];
     b.extend_from_slice(payload);
     b
 }
+
+/// The remote's single session bound (the crate's `MAX_MUX_READ`,
+/// mirrored — the harness must byte-match the wire): the max frame
+/// payload.  Sized one default pipe full minus the 4-byte header
+/// (`4 + SESSION_CAP` = 65536), so a framed read fits one pipe.
+const SESSION_CAP: usize = 64 * 1024 - 4;
 
 pub struct Frame {
     pub stream: u16,
     pub active: bool,
     pub payload: Vec<u8>,
+}
+
+/// One 4-byte-header frame at the front of `b`, demuxed to the
+/// stream/active view of the remote's channel output (the master's
+/// channel input, expected set {24 `StdoutData`, 25 `StderrData`,
+/// 26 `StdinClosed`, 27 `StdoutClosed`, 28 `StderrClosed`}):
+/// 24 → stream 0 active, 25 → stream 1 active, 26 → stream 2 close
+/// (the child-stdin-close report, wire spec section 3.5.2 — one
+/// meaning per direction; it can also stray in when the child's
+/// stdin read end closes on the child's own exit, the close/death
+/// race), 27 → stream 0 close, 28 → stream 1 close.  `Whole` carries
+/// the frame and the bytes it consumed (4 for a close, 4 + len for
+/// data); `Partial` — the frame straddles the cut (the lenient parse
+/// stops there); `Violation` — a code outside the set, a close with
+/// a nonzero length, or a payload over the `SESSION_CAP` bound (the
+/// strict parse fails the drive).
+enum OneFrame {
+    Whole(Frame, usize),
+    Partial,
+    Violation(String),
+}
+
+fn one_frame(b: &[u8]) -> OneFrame {
+    if b.len() < 4 {
+        return OneFrame::Partial;
+    }
+    let (stream, active) = match b[0] {
+        24 => (0, true), // StdoutData
+        25 => (1, true), // StderrData
+        26 => (2, false), // StdinClosed — the child-stdin-close report
+        27 => (0, false), // StdoutClosed
+        28 => (1, false), // StderrClosed
+        c => {
+            return OneFrame::Violation(format!(
+                "code {c} is not a session frame (the remote sends 24/25/26/27/28)"
+            ))
+        }
+    };
+    let ln = ((b[1] as usize) << 16) | ((b[2] as usize) << 8) | (b[3] as usize);
+    if !active {
+        if ln != 0 {
+            return OneFrame::Violation(format!(
+                "a close frame carries a {ln}-byte length (expected 0)"
+            ));
+        }
+        return OneFrame::Whole(
+            Frame {
+                stream,
+                active,
+                payload: Vec::new(),
+            },
+            4,
+        );
+    }
+    if ln > SESSION_CAP {
+        return OneFrame::Violation(format!(
+            "a data frame of {ln} bytes exceeds the {SESSION_CAP}-byte bound"
+        ));
+    }
+    if b.len() < 4 + ln {
+        return OneFrame::Partial;
+    }
+    OneFrame::Whole(
+        Frame {
+            stream,
+            active,
+            payload: b[4..4 + ln].to_vec(),
+        },
+        4 + ln,
+    )
 }
 
 /// The framed spawn report at the front of `raw` (wire spec section 3.3: it
@@ -731,33 +826,26 @@ fn demux_frames(raw: &[u8]) -> Result<Vec<Frame>, String> {
     let mut frames = Vec::new();
     let mut body = raw;
     while !body.is_empty() {
-        if body.len() < 8 {
-            return Err(format!(
-                "truncated frame header: {:?}",
-                &body[..body.len().min(32)]
-            ));
+        match one_frame(body) {
+            OneFrame::Whole(f, taken) => {
+                frames.push(f);
+                body = &body[taken..];
+            }
+            OneFrame::Partial => {
+                return Err(format!(
+                    "truncated frame at the lane's end: {:?}",
+                    &body[..body.len().min(32)]
+                ))
+            }
+            OneFrame::Violation(why) => return Err(why),
         }
-        let stream = u16::from_be_bytes(body[0..2].try_into().unwrap());
-        let active = body[2] != 0;
-        let ln = u32::from_be_bytes(body[3..7].try_into().unwrap()) as usize;
-        let total = 8 + if active { ln } else { 0 };
-        if body.len() < total {
-            return Err(format!(
-                "truncated frame body (stream {stream}, active {active})"
-            ));
-        }
-        frames.push(Frame {
-            stream,
-            active,
-            payload: body[8..total].to_vec(),
-        });
-        body = &body[total..];
     }
     Ok(frames)
 }
 
 /// The payload probe's lenient parse (its `drive`): the spawn
-/// report only if complete, the frames stopping at a partial tail.
+/// report only if complete, the frames stopping at a partial tail
+/// or a code that is not a session frame.
 pub fn split_lenient(raw: &[u8]) -> (Option<(u16, Vec<u8>)>, Vec<Frame>) {
     let mut frames = Vec::new();
     let mut body = raw;
@@ -769,20 +857,16 @@ pub fn split_lenient(raw: &[u8]) -> (Option<(u16, Vec<u8>)>, Vec<Frame>) {
             Some((code, msg))
         }
     };
-    while body.len() >= 8 {
-        let stream = u16::from_be_bytes(body[0..2].try_into().unwrap());
-        let active = body[2] != 0;
-        let ln = u32::from_be_bytes(body[3..7].try_into().unwrap()) as usize;
-        let plen = if active { ln } else { 0 };
-        if 8 + plen > body.len() {
-            break; // partial frame at the cut
+    while !body.is_empty() {
+        match one_frame(body) {
+            OneFrame::Whole(f, taken) => {
+                frames.push(f);
+                body = &body[taken..];
+            }
+            OneFrame::Partial | OneFrame::Violation(_) => {
+                break; // not a whole frame at the cut
+            }
         }
-        frames.push(Frame {
-            stream,
-            active,
-            payload: body[8..8 + plen].to_vec(),
-        });
-        body = &body[8 + plen..];
     }
     (conf, frames)
 }

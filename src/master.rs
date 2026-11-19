@@ -46,7 +46,7 @@
 use std::ffi::{OsStr, OsString};
 use std::os::unix::io::RawFd;
 
-use crate::frame::{self, ExecRequest, FrameAcc, Ready, TLVFrame, MAX_MUX_READ};
+use crate::frame::{self, ExecRequest, Ready, TLVFrame};
 use crate::log;
 use crate::procx::{self, Spawn};
 use crate::protocol::{End, Outcome, Protocol};
@@ -245,11 +245,17 @@ impl<'a> Protocol for Start<'a> {
         // the name fits)
         procx::prctl_set_name("qrsh");
         log::set_debug(parsed.debug);
+        // the step bracket (section 4.8) — this step establishes the
+        // debug flag, so its enter is the first line it can log; the
+        // usage-failure exit (above) predates the flag and logs no
+        // bracket
+        log::master_debug("step Start enter");
         log::master_info(&format!(
             "Started with arguments: {}",
             super::quoted_ellipsized(self.args)
         ));
 
+        log::master_debug("step Start exit ok");
         Ok(parsed)
     }
 }
@@ -258,6 +264,7 @@ impl Protocol for ReadyForConnection {
     type Next = QrexecRunning;
 
     fn step(self) -> Result<QrexecRunning, Outcome> {
+        log::master_debug("step ReadyForConnection enter");
         // section 4.3.2: the artifact the master delivers
         // is the artifact it runs (self, or the probe corpus under
         // `--exe`).  Its length is measured from this read at run time
@@ -269,6 +276,7 @@ impl Protocol for ReadyForConnection {
             Ok(p) => p,
             Err(msg) => {
                 log::master_error(&msg);
+                log::master_debug("step ReadyForConnection exit err");
                 return Err(Outcome::Code(127));
             }
         };
@@ -285,6 +293,7 @@ impl Protocol for ReadyForConnection {
             Ok(fd) => fd,
             Err(e) => {
                 log::master_error(&format!("cannot dup stderr: {}", procx::strerror(e)));
+                log::master_debug("step ReadyForConnection exit err");
                 return Err(Outcome::Code(124));
             }
         };
@@ -301,6 +310,7 @@ impl Protocol for ReadyForConnection {
                     "cannot launch qrexec-client-vm: {}",
                     procx::strerror(e)
                 ));
+                log::master_debug("step ReadyForConnection exit err");
                 return Err(Outcome::Code(127));
             }
         };
@@ -311,10 +321,12 @@ impl Protocol for ReadyForConnection {
                     "cannot launch qrexec-client-vm: {}",
                     procx::strerror(e)
                 ));
+                log::master_debug("step ReadyForConnection exit err");
                 return Err(Outcome::Code(127));
             }
         };
 
+        log::master_debug("step ReadyForConnection exit ok");
         Ok(QrexecRunning {
             vm: self.vm,
             payload,
@@ -368,6 +380,10 @@ impl Protocol for QrexecRunning {
     type Next = BootstrapDelivery;
 
     fn step(self) -> Result<BootstrapDelivery, Outcome> {
+        // the step bracket (section 4.8): the child branch never
+        // returns (exec or die), so the exit line is the parent's
+        // alone
+        log::master_debug("step QrexecRunning enter");
         match procx::fork() {
             Ok(Spawn::InChild) => {
                 // the section 5.3 `setpgid(0, 0)` call site: the proxy
@@ -412,6 +428,7 @@ impl Protocol for QrexecRunning {
                 // right after spawn (section 4.3.3; section 5.3 "the six
                 // named places")
                 let _ = procx::waitpid_nb(pid);
+                log::master_debug("step QrexecRunning exit ok");
                 Ok(BootstrapDelivery {
                     payload: self.payload,
                     line: self.line,
@@ -429,6 +446,7 @@ impl Protocol for QrexecRunning {
                     "cannot launch qrexec-client-vm: {}",
                     procx::strerror(e)
                 ));
+                log::master_debug("step QrexecRunning exit err");
                 Err(Outcome::Code(127))
             }
         }
@@ -448,7 +466,7 @@ struct BootstrapDelivery {
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
     /// The channel master→proxy (the proxy's stdin) — boot
-    /// traffic and the stream-0 frames leave here.
+    /// traffic and the session frames leave here.
     proxy_in: RawFd,
     /// The channel proxy→master (the proxy's stdout) — the
     /// confirmations and the session frames arrive here.
@@ -467,6 +485,7 @@ impl Protocol for BootstrapDelivery {
     type Next = Handshake;
 
     fn step(self) -> Result<Handshake, Outcome> {
+        log::master_debug("step BootstrapDelivery enter");
         // section 4.3.4, first half: boot data on the
         // not-yet-session channel.  One writer, the partial-write loop,
         // completely: the helper line with its trailing newline, then
@@ -492,6 +511,7 @@ impl Protocol for BootstrapDelivery {
         boot.extend_from_slice(&self.payload);
         log::master_debug("Writing the helper text into the other side");
         if procx::write_all(self.proxy_in, &boot).is_err() {
+            log::master_debug("step BootstrapDelivery exit err");
             return Err(match scrape_confirmation(self.proxy_out, &mut [0u8; 64]) {
                 Some((code, msg)) => settle_conf(code, &msg),
                 None => proxy_death_report(
@@ -502,6 +522,7 @@ impl Protocol for BootstrapDelivery {
             });
         }
 
+        log::master_debug("step BootstrapDelivery exit ok");
         Ok(Handshake {
             argv: self.argv,
             pid: self.pid,
@@ -525,7 +546,7 @@ struct Handshake {
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
     /// The channel master→proxy (the proxy's stdin) — the
-    /// stream-0 frames leave here.
+    /// session frames leave here.
     proxy_in: RawFd,
     /// The channel proxy→master (the proxy's stdout) — the
     /// confirmation arrives here.
@@ -543,6 +564,7 @@ impl Protocol for Handshake {
     type Next = AwaitSpawn;
 
     fn step(self) -> Result<AwaitSpawn, Outcome> {
+        log::master_debug("step Handshake enter");
         // --- the command handshake (section 4.3.4, second half /
         // wire spec section 3.3): the readiness frame read (the
         // remote proves it is on the lane before any command byte
@@ -573,9 +595,11 @@ impl Protocol for Handshake {
                     "while receiving the readiness frame: {}",
                     procx::strerror(e)
                 ));
+                log::master_debug("step Handshake exit err");
                 return Err(Outcome::Code(124));
             }
             Err(frame::FrameReadError::IncompleteHeaderRead { .. }) => {
+                log::master_debug("step Handshake exit err");
                 return Err(proxy_death_report(
                     self.chld_rd,
                     self.pid,
@@ -586,6 +610,7 @@ impl Protocol for Handshake {
             // protocol violation; the payload-read variants are
             // structurally unreachable from the `Ready`
             Err(e) => {
+                log::master_debug("step Handshake exit err");
                 return Err(proxy_death_report(
                     self.chld_rd,
                     self.pid,
@@ -600,6 +625,7 @@ impl Protocol for Handshake {
         // closed, the proxy is dead.  No scrape — `Ready` has
         // landed, the residue moment is over, nothing can be parked.
         if ExecRequest(self.argv).try_write(self.proxy_in).is_err() {
+            log::master_debug("step Handshake exit err");
             return Err(proxy_death_report(
                 self.chld_rd,
                 self.pid,
@@ -623,6 +649,7 @@ impl Protocol for Handshake {
             Ok(frame::Either::Left(_)) => {} // the confirmation phase follows
             Ok(frame::Either::Right(_)) => {
                 log::master_error("remote refused the command");
+                log::master_debug("step Handshake exit err");
                 return Err(Outcome::Code(125));
             }
             Err(frame::FrameReadError::Eio(e)) => {
@@ -630,9 +657,11 @@ impl Protocol for Handshake {
                     "while receiving the exec reply: {}",
                     procx::strerror(e)
                 ));
+                log::master_debug("step Handshake exit err");
                 return Err(Outcome::Code(124));
             }
             Err(frame::FrameReadError::IncompleteHeaderRead { .. }) => {
+                log::master_debug("step Handshake exit err");
                 return Err(proxy_death_report(
                     self.chld_rd,
                     self.pid,
@@ -644,6 +673,7 @@ impl Protocol for Handshake {
             // variants are structurally unreachable from the
             // `ExecAck`/`ExecNAK`
             Err(e) => {
+                log::master_debug("step Handshake exit err");
                 return Err(proxy_death_report(
                     self.chld_rd,
                     self.pid,
@@ -652,6 +682,7 @@ impl Protocol for Handshake {
             }
         }
 
+        log::master_debug("step Handshake exit ok");
         Ok(AwaitSpawn {
             pid: self.pid,
             proxy_in: self.proxy_in,
@@ -670,7 +701,7 @@ struct AwaitSpawn {
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
     /// The channel master→proxy (the proxy's stdin) — the
-    /// stream-0 frames leave here.
+    /// session frames leave here.
     proxy_in: RawFd,
     /// The channel proxy→master (the proxy's stdout) — the
     /// confirmation arrives here.
@@ -688,6 +719,7 @@ impl Protocol for AwaitSpawn {
     type Next = Session;
 
     fn step(self) -> Result<Session, Outcome> {
+        log::master_debug("step AwaitSpawn enter");
         // --- the confirmation phase (section 4.3.5)
         // — the TTY stays out of the read list until the session loop.
         // The proxy may die before the confirmation arrives; the two
@@ -700,8 +732,14 @@ impl Protocol for AwaitSpawn {
         // on it (wire spec section 3.3: the confirmation follows the
         // reply).
         loop {
-            let ready = procx::poll_wait(&[self.proxy_out, self.chld_rd]);
-            if ready.has(0) {
+            // -1: every exit path (confirmation, fault, proxy death)
+            // needs an event, and both are on the list
+            let mut list = [
+                Some(procx::PollEntry::readable(self.proxy_out)),
+                Some(procx::PollEntry::readable(self.chld_rd)),
+            ];
+            procx::poll_wait(&mut list, -1);
+            if list[0].is_some_and(|e| e.ready) {
                 match frame::read_either::<frame::SpawnConfirmation, frame::SpawnFault>(
                     self.proxy_out,
                 ) {
@@ -710,6 +748,7 @@ impl Protocol for AwaitSpawn {
                         break;
                     }
                     Ok(frame::Either::Right(fault)) => {
+                        log::master_debug("step AwaitSpawn exit err");
                         return Err(settle_conf(fault.code, &fault.msg));
                     }
                     Err(frame::FrameReadError::Eio(e)) => {
@@ -717,6 +756,7 @@ impl Protocol for AwaitSpawn {
                             "confirmation read failed: {}",
                             procx::strerror(e)
                         ));
+                        log::master_debug("step AwaitSpawn exit err");
                         return Err(Outcome::Code(124));
                     }
                     Err(_) => {
@@ -726,11 +766,12 @@ impl Protocol for AwaitSpawn {
                         // row 4 non-covered edges (where the calling
                         // terminal gets the bash stderr detail)
                         log::master_error("remote sent no confirmation: channel closed");
+                        log::master_debug("step AwaitSpawn exit err");
                         return Err(Outcome::Code(125));
                     }
                 }
             }
-            if ready.has(1) {
+            if list[1].is_some_and(|e| e.ready) {
                 // reaping site 3: the confirmation-phase early death
                 let _ = procx::read_some(self.chld_rd, &mut [0u8; 64]);
                 match procx::waitpid_nb(self.pid) {
@@ -739,16 +780,19 @@ impl Protocol for AwaitSpawn {
                             "proxy died before confirmation, status {}",
                             u8::from(Outcome::Child(st))
                         ));
+                        log::master_debug("step AwaitSpawn exit err");
                         return Err(Outcome::Child(st));
                     }
                     None => {
                         log::master_error("proxy died before confirmation, status unknown");
+                        log::master_debug("step AwaitSpawn exit err");
                         return Err(Outcome::Code(125));
                     }
                 }
             }
         }
 
+        log::master_debug("step AwaitSpawn exit ok");
         Ok(Session {
             pid: self.pid,
             proxy_in: self.proxy_in,
@@ -760,6 +804,26 @@ impl Protocol for AwaitSpawn {
     }
 }
 
+/// A local sink's pending bytes (section 4.3.7): child-output frames
+/// the sink has not taken yet.  The sinks are `O_NONBLOCK` for the
+/// session's duration (the `NonblockGuard` at the session's entry),
+/// so a full sink pipe cannot block the loop — the bytes wait here
+/// and leave on the sink's POLLOUT wake (the flush branch).  `close`
+/// carries the remote's `*Closed` frame (P16): the close is deferred
+/// until the pending bytes are out, so the caller's pipeline sees
+/// every relayed byte before the EOF.  `buf` is bounded (about two
+/// frames — see the session loop's read-side hold comment); it is
+/// dropped by the flush's `EPIPE` demotion (P15).
+struct SinkPending {
+    /// The relayed bytes, `off..` still owed to the sink.
+    buf: Vec<u8>,
+    /// The flush offset into `buf`.
+    off: usize,
+    /// The deferred `*Closed` frame (P16): close the sink when `off`
+    /// reaches `buf.len()`.
+    close: bool,
+}
+
 /// State 6 (terminal): the spawn was confirmed clean — the session
 /// (section 4.3.7); every master terminal status settles here,
 /// through the single status point (section 4.7).
@@ -767,7 +831,7 @@ struct Session {
     /// The proxy's pid — the master's only direct child.
     pid: libc::pid_t,
     /// The channel master→proxy (the proxy's stdin) — the
-    /// stream-0 frames leave here.
+    /// session frames leave here.
     proxy_in: RawFd,
     /// The channel proxy→master (the proxy's stdout) — the
     /// session frames arrive here.
@@ -797,54 +861,429 @@ impl Session {
     /// P18 closeout — one session, one call; every master terminal
     /// status settles here.
     fn finish(self) -> Outcome {
-        let mut scratch = vec![0u8; MAX_MUX_READ];
-
+        // the terminal step's bracket (section 4.8): Session always
+        // settles with the run's outcome, so its exit carries no
+        // ok/err suffix — the status rides on the closeout line
+        // (`proxy exit status …`)
+        log::master_debug("step Session enter");
         // --- the session loop (section 4.3.7):
-        // the poll list re-shapes per wake — the TTY entry leaves it once
-        // the keyboard's close frame has been sent.  No signal entry any
-        // more: signals are a master-local event (spec section 4.3.6)
-        let mut acc = FrameAcc::new();
-        let mut sink_live = [true, true]; // stream 0 -> local stdout, 1 -> saved_stderr
+        // the poll list re-shapes per wake — the TTY entry leaves it
+        // once the keyboard's close frame has been prepared or the
+        // child-stdin-close report (code 26, remote to master) has
+        // been honored, and while a frame is in flight (source
+        // exclusion, wire spec section 3.5.4); the channel is a POLLOUT entry while the outbound
+        // slot is filled, and leaves the read side once the lane is
+        // protocol-dead; the local sinks are POLLOUT entries while
+        // their pending buffers are full (the flush).  No signal
+        // entry any more: signals are a master-local event (spec
+        // section 4.3.6).  The slots are ordered as the branches
+        // below act on them.  Index ground: [0]=proxy stdin (POLLOUT,
+        // the in-flight advance), [1]=local stdout sink (POLLOUT),
+        // [2]=saved-stderr sink (POLLOUT), [3]=channel read,
+        // [4]=death pipe, [5]=keyboard — a `None` slot is one that
+        // left the list on this wake; after `poll_wait`, each
+        // entry's `ready` is the wake's branch bit at that index
+        //
+        // the session non-blocking guard (section 4.3.7): both local
+        // sinks AND the proxy-stdin pipe are `O_NONBLOCK` for the
+        // session's duration — the POLLOUT-driven flush must return
+        // (a short count, or an `EPIPE`), never block, and the
+        // in-flight advance on the proxy-stdin pipe must be a short
+        // write: a blocking advance is what locks the bidirectional
+        // pipe-pair fill (the advance waits on the proxy to drain
+        // this pipe, the proxy waits on this loop to read its
+        // stdout, which holds the frame the advance is sending) —
+        // and the guard restores all three on every exit, unwind
+        // included: the saved stderr shares its description with fd
+        // 2, and the post-session `eprintln!` (the catch-all,
+        // section 4.1) would EAGAIN-panic on a non-blocking stderr
+        let _sink_guard = procx::NonblockGuard::new(1, self.saved_stderr, self.proxy_in);
+        let mut parser = frame::SessionParser::master();
+        let mut sender = frame::FrameWriter::new();
+        let mut source = frame::SourceReader::new();
+        let mut stdout_live = true; // stream 0: the local stdout
+        let mut stderr_live = true; // stream 1: saved_stderr
         let mut kbd_live = true;
+        // the lane is untrusted: a protocol error (an out-of-set code,
+        // a length violation) took the channel out of the read side —
+        // the session settles through the normal P17/P18
+        let mut proto_dead = false;
+        // the P17 status, remembered: the loop settles it once the
+        // in-flight frame is out, the channel's final lines are
+        // drained, and the sinks' pending buffers are empty (D3:
+        // wake order = drain order)
+        let mut death: Option<Outcome> = None;
+        // the local sinks' pending bytes (section 4.3.7) — the
+        // stream-0 lane rides the local stdout, the stream-1 lane
+        // the saved stderr
+        let mut out_pending: Option<SinkPending> = None;
+        let mut err_pending: Option<SinkPending> = None;
+        // the sink close reports (wire spec section 3.5.2, codes
+        // 27/28, master to remote): owed by the P15 demotions — the
+        // dead sink's death leaves to the remote, which closes the
+        // child's matching read end so the child's next write
+        // EPIPEs (local pipe semantics).  The demotion fires on the
+        // sink's flush wake, which need not see the outbound slot
+        // free (a keyboard frame in flight), so the report waits for
+        // the consumption point after the in-flight advance; at most
+        // one report per lane per session (the demotion fires once,
+        // behind the sink's liveness flag)
+        let mut out_close_report_pending = false;
+        let mut err_close_report_pending = false;
 
         loop {
-            let mut list: [RawFd; 3] = [self.proxy_out, 0, 0];
-            let mut n = 1usize;
-            let tty_i: Option<usize> = if kbd_live {
-                list[n] = 0; // stdin is the keyboard fd (the probe pipe in local runs)
-                let i = n;
-                n += 1;
-                Some(i)
-            } else {
-                None
-            };
-            let chld_i = n;
-            list[n] = self.chld_rd;
-            n += 1;
-            let ready = procx::poll_wait(&list[..n]);
+            log::master_debug("Loop iteration");
+            let mut list: [Option<procx::PollEntry>; 6] = [
+                // We have a frame of data to send to the proxy, so we will poll
+                // the stdin to the proxy.
+                (!sender.empty()).then(|| {
+                    log::master_debug("Polling proxy stdin");
+                    procx::PollEntry::writable(self.proxy_in)
+                }),
+                // We have data to write to stdout, so we will poll
+                // stdout to see if we can write it.
+                out_pending.is_some().then(|| {
+                    log::master_debug("Polling stdout");
+                    procx::PollEntry::writable(1)
+                }),
+                // We have data to write to stderr, so we will poll
+                // stderr to see if we can write it.
+                err_pending.is_some().then(|| {
+                    log::master_debug("Polling stderr");
+                    procx::PollEntry::writable(self.saved_stderr)
+                }),
+                // The protocol is alive and we have nothing to write to
+                // either stdout or stderr, so we will check if the proxy
+                // has anything to send to us.
+                (!proto_dead && out_pending.is_none() && err_pending.is_none()).then(|| {
+                    log::master_debug("Polling proxy stdout");
+                    procx::PollEntry::readable(self.proxy_out)
+                }),
+                // Check if the child (qrexec-client-vm) has died on us.
+                Some(procx::PollEntry::readable(self.chld_rd)),
+                // Stdin is open, we have nothing to send to the proxy, and
+                // the process has not died on us yet, so we will check if
+                // stdin has anything for us.
+                (kbd_live && sender.empty() && death.is_none()).then(|| {
+                    log::master_debug("Polling stdin");
+                    procx::PollEntry::readable(0)
+                }),
+            ];
+
+            // timeout -1: every exit path (channel EOF, proxy death, the
+            // protocol-error settle) needs an event, and each is on
+            // the list — the wake-end check settles before the next
+            // poll
+            procx::poll_wait(&mut list, -1);
+            log::master_debug("Poll complete");
             let mut channel_dead = false;
 
-            // (1) channel demux — final lines arrive before any end (D3)
-            if ready.has(0) {
-                match procx::read_some(self.proxy_out, &mut scratch) {
-                    Ok(0) => {
-                        // P18: channel EOF — the remote's exit closed the
-                        // channel; hand out what the accumulator holds
-                        // (complete frames only), then break
-                        log::master_debug("channel EOF");
-                        while let Some(f) = acc.pop() {
-                            sink_write(&f, &mut sink_live, self.saved_stderr);
+            // The pipe to the proxy is writable now — the in-flight
+            // frame advances with one SHORT write: the pipe is
+            // `O_NONBLOCK` (the guard), so the call cannot block —
+            // an `EAGAIN` is impossible at the call, because POLLOUT
+            // was seen at the list build (the pipe holds at least one
+            // byte of room) and this loop is the pipe's only writer.
+            // A blocking advance here is the bidirectional pipe-pair
+            // lock: the advance waits on the proxy to drain this
+            // pipe, the proxy waits on this loop to read its stdout,
+            // which holds the frame the advance is sending.
+            // Invariant: this can only ever be true if the sender has
+            // data to send, because otherwise we don't poll that pipe.
+            if list[0].is_some_and(|proxy_in_fd| proxy_in_fd.ready) {
+                sender = if let frame::FrameWriter::InFlight(s) = sender {
+                    match s.write_some(self.proxy_in) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            // the frame is lost (the slot clears with
+                            // the error).  The pipe is single-writer
+                            // and poll-driven, so the failure is an
+                            // EPIPE: the proxy is already dead.  No
+                            // line — its death wake (P17) ends the
+                            // session, the closeout reporting the
+                            // status (no state change here)
+                            frame::FrameWriter::Empty(frame::WriterEmpty)
                         }
-                        break;
                     }
-                    Ok(m) => {
-                        acc.extend(&scratch[..m]);
-                        while let Some(f) = acc.pop() {
-                            sink_write(&f, &mut sink_live, self.saved_stderr);
+                } else {
+                    unreachable!(
+                        "advance on an empty slot — the POLLOUT slot exists only while filled"
+                    )
+                }
+            }
+
+            // the sink close reports — one per wake while the slot is
+            // empty (the advance above may have just freed it): the
+            // demoted sink's death leaves to the remote, which closes
+            // the child's matching read end (wire spec section 3.5.2,
+            // codes 27/28, master to remote).  Fixed order — the
+            // reports close different child fds and interact with
+            // nothing
+            if sender.empty() && (out_close_report_pending || err_close_report_pending) {
+                let out = out_close_report_pending;
+                if out {
+                    out_close_report_pending = false;
+                } else {
+                    err_close_report_pending = false;
+                }
+                log::master_debug(if out {
+                    "reporting local sink 0 dead to remote"
+                } else {
+                    "reporting local sink 1 dead to remote"
+                });
+                sender = match sender {
+                    frame::FrameWriter::Empty(e) => {
+                        if out {
+                            e.frame_stdout(frame::StdoutClosed)
+                        } else {
+                            e.frame_stderr(frame::StderrClosed)
                         }
+                    }
+                    frame::FrameWriter::InFlight(_) => {
+                        unreachable!("prepare on a filled slot — the slot check above is broken")
+                    }
+                };
+            }
+
+            // Stdout of the master is writable now.
+            // Invariant: this can only ever be true if there is pending
+            // standard output coming from the remote to write to stdout.
+            // Local sink flush — before the channel demux, so
+            // the final lines leave before any end (D3: wake order =
+            // drain order): one `write_some` of each sink's
+            // remainder on its POLLOUT wake — the sinks are
+            // `O_NONBLOCK` (the guard at the session's entry), so a
+            // full pipe returns a short count instead of blocking the
+            // loop; the deferred close (P16) leaves only after the
+            // bytes; an `EPIPE` is the P15 demotion (close + drop,
+            // debug `local sink <n> dead`, owe the sink close
+            // report, continue — never fatal)
+            if list[1].is_some_and(|e| e.ready) {
+                if let Some(p) = out_pending.take() {
+                    match procx::write_some(1, &p.buf[p.off..]) {
+                        Ok(n) => {
+                            let off = p.off + n;
+                            if off == p.buf.len() {
+                                if p.close {
+                                    procx::close(1);
+                                    stdout_live = false;
+                                    log::master_debug("remote closed stream 0");
+                                }
+                            } else {
+                                out_pending = Some(SinkPending {
+                                    buf: p.buf,
+                                    off,
+                                    close: p.close,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            // P15: the sink died (its reader is
+                            // gone) — demote it, drop the pending,
+                            // owe the close report: the remote
+                            // closes the child's stdout read end on
+                            // it, the child's next write EPIPEs
+                            // (local pipe semantics)
+                            log::master_debug("local sink 0 dead");
+                            procx::close(1);
+                            stdout_live = false;
+                            out_close_report_pending = true;
+                        }
+                    }
+                }
+            }
+
+            // Stderr of the master is writable now.
+            // Same as above.
+            // Invariant: this can only ever be true if there is pending
+            // standard error coming from the remote to write to stderr.
+            if list[2].is_some_and(|e| e.ready) {
+                if let Some(p) = err_pending.take() {
+                    match procx::write_some(self.saved_stderr, &p.buf[p.off..]) {
+                        Ok(n) => {
+                            let off = p.off + n;
+                            if off == p.buf.len() {
+                                if p.close {
+                                    procx::close(self.saved_stderr);
+                                    stderr_live = false;
+                                    log::master_debug("remote closed stream 1");
+                                }
+                            } else {
+                                err_pending = Some(SinkPending {
+                                    buf: p.buf,
+                                    off,
+                                    close: p.close,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            // P15: the sink died (its reader is
+                            // gone) — demote it, drop the pending,
+                            // owe the close report: the remote
+                            // closes the child's stderr read end on
+                            // it, the child's next write EPIPEs
+                            // (local pipe semantics)
+                            log::master_debug("local sink 1 dead");
+                            procx::close(self.saved_stderr);
+                            stderr_live = false;
+                            err_close_report_pending = true;
+                        }
+                    }
+                }
+            }
+
+            // Remote has data they want us to read.
+            // Invariant: this can only ever be true if the protocol is
+            // not marked as dead, and the sinks hold no pending bytes
+            // (the entry leaves the read side while the pending is
+            // non-empty — the read-side hold; a HUP'd channel is ready on
+            // every poll, so reading it while the sinks are full would
+            // busy-wake the loop until they drain, and a live channel
+            // with data would grow the pending buffers unbounded)
+            let demux = list[3].is_some_and(|e| e.ready);
+            if demux {
+                match parser.step(self.proxy_out) {
+                    // one remote frame onto its local sink:
+                    // `StdoutData` → the local stdout, `StderrData` →
+                    // `saved_stderr`; per-sink demotion — P15: a
+                    // failed data write closes and drops the sink;
+                    // P16: a close frame closes the sink once
+                    // (honoring the stream-0 close is `close(1)`,
+                    // the master's own stdout being the write side
+                    // of the caller's pipeline).  The parser's lane
+                    // monotonicity rejects a post-close frame as a
+                    // protocol error, so each sink sees its close at
+                    // most once; the liveness flags record the
+                    // demotion a failed write caused
+                    Ok(Some(f)) => match f {
+                        frame::SessionFrame::StdoutData(payload) => {
+                            // P15: onto the sink's pending buffer —
+                            // the flush branch leaves it on the
+                            // sink's POLLOUT wake (the demux itself
+                            // never writes: the sink is
+                            // non-blocking, and the write must not
+                            // block the loop); the sink stays live
+                            // unless its flush fails (an
+                            // unconditional close here would drop
+                            // the sink on the first data frame and
+                            // lose every later frame)
+                            if stdout_live {
+                                if let Some(p) = out_pending.as_mut() {
+                                    p.buf.extend_from_slice(&payload);
+                                } else {
+                                    out_pending = Some(SinkPending {
+                                        buf: payload,
+                                        off: 0,
+                                        close: false,
+                                    });
+                                }
+                            }
+                        }
+                        frame::SessionFrame::StdoutClosed => {
+                            // P16: the local stdout closes once — a
+                            // downstream `| program` sees EOF the
+                            // moment the remote child's stdout
+                            // closes; with bytes pending the close is
+                            // DEFERRED (the caller sees the pending
+                            // bytes first, then the EOF) — the flush
+                            // branch honors it
+                            if stdout_live {
+                                if let Some(p) = out_pending.as_mut() {
+                                    p.close = true;
+                                } else {
+                                    log::master_debug("remote closed stream 0");
+                                    procx::close(1);
+                                    stdout_live = false;
+                                }
+                            }
+                        }
+                        frame::SessionFrame::StderrData(payload) => {
+                            if stderr_live {
+                                if let Some(p) = err_pending.as_mut() {
+                                    p.buf.extend_from_slice(&payload);
+                                } else {
+                                    err_pending = Some(SinkPending {
+                                        buf: payload,
+                                        off: 0,
+                                        close: false,
+                                    });
+                                }
+                            }
+                        }
+                        frame::SessionFrame::StderrClosed => {
+                            if stderr_live {
+                                if let Some(p) = err_pending.as_mut() {
+                                    p.close = true;
+                                } else {
+                                    log::master_debug("remote closed stream 1");
+                                    procx::close(self.saved_stderr);
+                                    stderr_live = false;
+                                }
+                            }
+                        }
+                        // code 26, remote to master: the child closed
+                        // its own stdin while alive — close the local
+                        // stdin (fd 0) and stop framing: the keyboard
+                        // entry leaves the poll list with `kbd_live`.
+                        // Idempotent behind `kbd_live`: if the TTY EOF
+                        // fired too (both directions in one session)
+                        // the second close is a no-op — the parser's
+                        // lane monotonicity keeps the report to one
+                        // frame regardless
+                        frame::SessionFrame::StdinClosed => {
+                            if kbd_live {
+                                log::master_debug("child stdin closed, closing local stdin");
+                                procx::close(0);
+                                kbd_live = false;
+                            }
+                        }
+                        // the keystroke data lane (code 23) never
+                        // reaches the master's channel input — the
+                        // parser's expected set rejects it (the
+                        // keystroke direction is master to remote)
+                        frame::SessionFrame::StdinData(_) => {}
+                    },
+                    Ok(None) => {
+                        // the frame is in flight: resume on the
+                        // next wake
+                    }
+                    Err(frame::FrameReadError::IncompleteHeaderRead { .. })
+                    | Err(frame::FrameReadError::IncompletePayloadRead { .. }) => {
+                        // P18: channel EOF — the remote's exit
+                        // closed the channel; the in-flight frame
+                        // (if any) is discarded (port design
+                        // section 4.3).  The sinks are provably
+                        // empty here: the read-side hold keeps the
+                        // channel out of the read side while the
+                        // pending is non-empty, so the EOF is read
+                        // only on a wake where the caller's final
+                        // lines are already out (D3) — this wake
+                        // settles, no re-test
+                        log::master_debug("channel EOF");
+                        match death {
+                            // the final lines are drained:
+                            // settle on the remembered status
+                            Some(o) => {
+                                log::master_debug("step Session exit");
+                                return o;
+                            }
+                            // the proxy's status is not yet known —
+                            // break to the closeout (P18)
+                            None => break,
+                        }
+                    }
+                    Err(frame::FrameReadError::Eio(e)) => {
+                        log::master_error(&format!("channel read failed: {}", procx::strerror(e)));
+                        channel_dead = true;
                     }
                     Err(e) => {
-                        log::master_error(&format!("channel read failed: {}", procx::strerror(e)));
+                        // a lane protocol error (an out-of-set
+                        // code, a length violation): the lane is
+                        // untrusted — no more channel reads; the
+                        // session settles through the normal
+                        // P17/P18
+                        log::master_error(&format!("channel protocol error: {e}"));
+                        proto_dead = true;
                         channel_dead = true;
                     }
                 }
@@ -852,38 +1291,64 @@ impl Session {
 
             // (2) proxy death — the master's session-end detector;
             // reaping site 4 (P17)
-            if !channel_dead && ready.has(chld_i) {
+            if !channel_dead && list[4].is_some_and(|e| e.ready) {
                 let _ = procx::read_some(self.chld_rd, &mut [0u8; 64]);
                 match procx::waitpid_nb(self.pid) {
                     Some(st) => {
                         // the proxy exits with the remote session's
-                        // status — the qrexec-client-vm convention
-                        return proxy_exit_closeout(st);
+                        // status — the qrexec-client-vm convention;
+                        // remembered: the in-flight frame and the
+                        // channel's final lines finish first (D3)
+                        death = Some(proxy_exit_closeout(st));
                     }
-                    None => return Outcome::Code(124),
+                    None => {
+                        log::master_debug("step Session exit");
+                        return Outcome::Code(124);
+                    }
                 }
             }
 
-            // (3) keyboard → stream-0 frames; EOF → the close frame
-            // (sent at most once) and the TTY leaves the poll list.
+            // the remembered death settles once the lane is drained:
+            // with the channel still in the read side the final lines
+            // are coming — the channel-EOF arm above settles them;
+            // with the lane protocol-dead (out of the read side)
+            // nothing is left to drain — settle when the slot is
+            // empty and the sinks' pending buffers are (the pending
+            // bytes are the caller's own output — the flush branches
+            // finish them first)
+            if proto_dead && sender.empty() && out_pending.is_none() && err_pending.is_none() {
+                if let Some(o) = death {
+                    log::master_debug("step Session exit");
+                    return o;
+                }
+            }
+
+            // (3) keyboard → StdinData frames; EOF → StdinClosed (sent
+            // at most once) and the TTY leaves the poll list.
             // The read runs only on a poll-ready TTY: an unguarded
             // read would block inside the loop and
             // starve the channel-EOF (P18) and death-wake (P17) branches
             // until the keyboard happened to end
-            if !channel_dead && tty_i.filter(|&i| ready.has(i)).is_some() {
-                match procx::read_some(0, &mut scratch) {
-                    Ok(0) => {
-                        if frame::send_frame(self.proxy_in, 0, false, &[]).is_err() {
-                            log::master_debug("stdin close frame failed");
-                        }
-                        kbd_live = false;
+            if !channel_dead && death.is_none() && list[5].is_some_and(|e| e.ready) {
+                match source.read_stdin(0) {
+                    Ok(frame::Either::Left(bytes)) => {
+                        sender = match sender {
+                            frame::FrameWriter::Empty(e) => e.frame_stdin(bytes),
+                            frame::FrameWriter::InFlight(_) => {
+                                unreachable!("prepare on a filled slot — the source exclusion regressed")
+                            }
+                        };
                     }
-                    Ok(m) => {
-                        if frame::send_frame(self.proxy_in, 0, true, &scratch[..m]).is_err() {
-                            log::master_debug("stdin frame failed");
-                            // the proxy is dying; its death wake (P17)
-                            // ends the session (no state change here)
-                        }
+                    Ok(frame::Either::Right(close)) => {
+                        // TTY EOF: the close frame, once; the TTY
+                        // leaves the list
+                        sender = match sender {
+                            frame::FrameWriter::Empty(e) => e.frame_stdin(close),
+                            frame::FrameWriter::InFlight(_) => {
+                                unreachable!("prepare on a filled slot — the source exclusion regressed")
+                            }
+                        };
+                        kbd_live = false;
                     }
                     Err(e) => {
                         // a fd-0 read anomaly (EINTR is re-read inside
@@ -907,10 +1372,12 @@ impl Session {
         // ordinary proxy mid-cleanup and report that self-inflicted
         // signal status as the session status (a signalable 131 instead
         // of the remote's own status).  No time-out polling anywhere.
-        match procx::waitpid_nb(self.pid) {
+        let settled = match procx::waitpid_nb(self.pid) {
             Some(st) => proxy_exit_closeout(st),
             None => proxy_exit_closeout(procx::waitpid_block(self.pid)),
-        }
+        };
+        log::master_debug("step Session exit");
+        settled
     }
 }
 
@@ -997,39 +1464,6 @@ fn proxy_death_report(chld_rd: RawFd, pid: libc::pid_t, context: &str) -> Outcom
             log::master_error(&format!("remote sent no confirmation: {context}"));
             Outcome::Code(125)
         }
-    }
-}
-
-/// One remote frame onto its local sink.  Stream 0 → the local
-/// stdout, stream 1 → `saved_stderr`; per-sink demotion (P15: a failed
-/// data write closes and drops the sink; P16: a close frame closes the
-/// sink once; repeated closes and data-after-close are no-ops, never
-/// errors).
-fn sink_write(f: &frame::Frame, sink_live: &mut [bool; 2], saved_stderr: RawFd) {
-    let dst: RawFd = match f.stream {
-        0 => 1,
-        1 => saved_stderr,
-        _ => return, // an unknown stream number: dropped silently
-    };
-    if !sink_live[f.stream as usize] {
-        return; // the sink was already dropped
-    }
-    if f.active {
-        // P15: emit; the sink stays live unless the write itself
-        // fails (an unconditional close here would drop the sink on
-        // the first data frame and lose every later frame)
-        if procx::write_all(dst, f.body).is_err() {
-            log::master_debug(&format!("local sink {} dead", f.stream));
-            procx::close(dst);
-            sink_live[f.stream as usize] = false;
-        }
-    } else {
-        // P16: close frame — close and drop once; idempotent (a
-        // repeat and any later data take the guard above, the
-        // no-op path)
-        log::master_debug(&format!("remote closed stream {}", f.stream));
-        procx::close(dst);
-        sink_live[f.stream as usize] = false;
     }
 }
 
