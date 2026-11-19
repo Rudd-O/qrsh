@@ -69,7 +69,12 @@ output as soon as the remote stops producing it, instead of
 hanging until the remote session itself ends.  Conversely,
 closing the master's standard input (e.g. `qrsh <vm> <cmd>
 </dev/null`) is relayed, so the remote child processes see EOF on
-their own standard input instead of blocking forever.
+their own standard input instead of blocking forever.  And the
+reverse holds for your own pipeline: if the downstream reader closes
+(e.g. `qrsh <vm> <cmd> | head -3`), the remote command's next write
+to that stream fails with `EPIPE` — the reader is gone — so the
+session ends promptly instead of relaying to a dead reader, with the
+same pipe semantics as a local pipeline.
 
 ```sh
 qrsh -d <vmname> command-to-run [arguments...]

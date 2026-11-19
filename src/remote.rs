@@ -532,23 +532,24 @@ impl Session {
                 // Check if the child has died.
                 Some(procx::PollEntry::readable(self.chld_rd)),
                 // We have something to write to the child stdin, so we
-                // will check if the child is accepting any input —
-                // with nothing pending we still watch the pipe: the
-                // POLLHUP wake is every reader of the child's stdin
-                // being gone — the child closed its own stdin while
-                // alive — and it reports the close to the master
-                // (code 26, remote to master, at most once per lane;
-                // the lane leaves the list with the sink, wire spec
-                // section 3.5.2).  The master closes its own stdin on
-                // the report and stops framing.  The report frame is
-                // prepared at the top of the next wake while the
-                // outbound slot is empty.
+                // will check if the child is accepting any input.
                 receiver
                     .is_some()
                     .then(|| {
                         log::remote_debug("Polling child stdin");
                         procx::PollEntry::writable(self.child_stdin_w)
                     })
+                    // With nothing pending we still watch the pipe:
+                    // the POLLHUP wake is every reader of the child's
+                    // stdin being gone — the child closed its own
+                    // stdin while alive — and it reports the close to
+                    // the master (code 26, remote to master, at most
+                    // once per lane; the lane leaves the list with the
+                    // sink, wire spec section 3.5.2).  The master
+                    // closes its own stdin on the report and stops
+                    // framing.  The report frame is prepared at the
+                    // top of the next wake while the outbound slot is
+                    // empty.
                     .or_else(|| {
                         stdin_open.then(|| {
                             log::remote_debug("Polling child stdin");
@@ -744,10 +745,9 @@ impl Session {
                 && receiver.is_some()
                 && list[4].is_some_and(|e| e.ready)
             {
-                // the branch condition holds `kbd` on this wake: the
-                // only taker before this branch is the death branch,
-                // and it sets `death`, which the condition requires
-                // be none
+                // the branch condition holds `kbd` on this wake: the only taker
+                // before this branch is the death branch, and it sets
+                // `death`, which the condition requires be none
                 let k = receiver.take().expect("the flush condition holds the pending");
                 let close = k.close;
                 log::remote_debug("attempting write to child stdin");
@@ -834,7 +834,10 @@ impl Session {
             // written only while the child lives — on the death wake
             // and after, an inbound frame is consumed but never
             // framed (the child's stdin is a dead sink; the
-            // same-wake invariant)
+            // same-wake invariant).  The sink close reports (codes
+            // 27/28, master to remote — the master's local sinks
+            // died) close the child's matching output read end, with
+            // no death check (wire spec section 3.5.2)
             if !channel_dead && list[5].is_some_and(|e| e.ready) {
                 log::remote_debug("Attempting read from stdin");
                 match parser.step(stdin) {
@@ -874,6 +877,34 @@ impl Session {
                                 stdin_open = false;
                                 log::remote_debug("child stdin closed by peer");
                             }
+                        }
+                    }
+                    Ok(Some(frame::SessionFrame::StdoutClosed)) => {
+                        // code 27, master to remote: the master's
+                        // local stdout died (its sink's flush EPIPEd)
+                        // — close the child's stdout read end: the
+                        // child's next write EPIPEs (local pipe
+                        // semantics, the master's reader being gone).
+                        // The lane leaves the list with the close;
+                        // the master already knows (it sent the
+                        // report), so no close frame back.  Applied
+                        // while the lane is open, no death check: a
+                        // grand-child holding the pipe past the
+                        // child's death EPIPEs at its next write too
+                        if stdout_open {
+                            log::remote_debug("master sink 0 dead, closing stdout of child");
+                            procx::close(self.child_stdout_r);
+                            stdout_open = false;
+                        }
+                    }
+                    Ok(Some(frame::SessionFrame::StderrClosed)) => {
+                        // code 28, master to remote: the master's
+                        // saved stderr died — the same close for the
+                        // child's stderr read end
+                        if stderr_open {
+                            log::remote_debug("master sink 1 dead, closing stderr of child");
+                            procx::close(self.child_stderr_r);
+                            stderr_open = false;
                         }
                     }
                     Ok(Some(_)) => {
@@ -1111,6 +1142,13 @@ fn child_exec(cmd: &[OsString], err_w: RawFd, ks_r: RawFd, co_w: RawFd, ce_w: Ra
     // everything except `err_w` itself (its classified byte is the
     // failure report, invariant 3; its CLOEXEC is the success signal)
     procx::close_all_but_stdio(err_w);
+    // section 4.5 invariant 6: the remote's own `SIGPIPE` ignore
+    // (its per-sink demotion policy, section 4.1) is inherited across
+    // the fork, and an ignored disposition survives the `execve` —
+    // reset it to the default, so the user command's own write into a
+    // gone reader (wire spec section 3.5.2, codes 27/28) ends it with
+    // the signal, as a local pipeline ends its writer
+    procx::sigpipe_default();
     // the raw-byte pass-through (wire spec section 3.3): the
     // handshake's decoded bytes are the `execve` bytes — no re-
     // encoding, no check

@@ -664,21 +664,23 @@ pub fn uid() -> u32 {
 /// One session frame in the unified 4-byte header form (wire spec
 /// section 3.5): `code (1B) + length (3B BE) + payload`.  The harness
 /// writes the master→remote direction (the remote's channel input,
-/// expected set {23 `StdinData`, 26 `StdinClosed`}): stream 0 →
-/// `StdinData` (23) data / `StdinClosed` (26) close; the stream 1 and
-/// 2 data codes (24 `StdoutData`, 25 `StderrData`) and the stream 1
-/// and 2 close codes (27 `StdoutClosed`, 28 `StderrClosed`) are the
-/// out-of-set probe class — the child's output only ever flows remote
-/// to master, so the remote's parser rejects them as a protocol
-/// error.  Close frames are exactly `[code, 0, 0, 0]`.
+/// expected set {23 `StdinData`, 26 `StdinClosed`, 27
+/// `StdoutClosed`, 28 `StderrClosed`}): stream 0 → `StdinData` (23)
+/// data / `StdinClosed` (26) close; the stream 1 and 2 data codes
+/// (24 `StdoutData`, 25 `StderrData`) are the out-of-set probe class
+/// — the child's output only ever flows remote to master, so the
+/// remote's parser rejects them as a protocol error; stream 1 close
+/// → `StdoutClosed` (27, the master sink-0-death report), stream 2
+/// close → `StderrClosed` (28, the master sink-1-death report).
+/// Close frames are exactly `[code, 0, 0, 0]`.
 pub fn frame(stream: u16, active: bool, payload: &[u8]) -> Vec<u8> {
     let code: u8 = match (stream, active) {
         (0, true) => 23, // StdinData
         (1, true) => 24, // StdoutData — the out-of-set probe
         (2, true) => 25, // StderrData — the out-of-set probe
         (0, false) => 26, // StdinClosed
-        (1, false) => 27, // StdoutClosed — the out-of-set probe
-        (2, false) => 28, // StderrClosed — the out-of-set probe
+        (1, false) => 27, // StdoutClosed — the sink-0-death report
+        (2, false) => 28, // StderrClosed — the sink-1-death report
         _ => panic!("harness frame: only streams 0..2"),
     };
     if !active {

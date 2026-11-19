@@ -75,11 +75,15 @@ the channel carry the session's 4-byte-header `TLVFrame`s of §3.5.
                       <- the master close(0), stops framing
   │◄─12  StdoutClosed — code 27 (child stdout EOF)────────────│
                       <- the master close(1)
-  │◄─13  StderrClosed — code 28 (child stderr EOF)────────────│
+  │──13  StdoutClosed — code 27 (local stdout sink dead)──────│
+                      → close the child stdout read end
+  │◄─14  StderrClosed — code 28 (child stderr EOF)────────────│
                       <- the master close(saved stderr)
+  │──15  StderrClosed — code 28 (saved-stderr sink dead)──────│
+                      → close the child stderr read end
   │                                                           │
   │════════════════════════════end════════════════════════════│
-  │◄─14  channel EOF (the remote returned the child's rc)─────│
+  │◄─16  channel EOF (the remote returned the child's rc)─────│
     the proxy exits rc (the qrexec convention)
     the master returns rc (its single closeout)
 ```
@@ -167,7 +171,7 @@ Step by step:
    child's stderr, to the master's saved stderr. Each direction is a
    separate byte stream with its own code set (the master's channel
    input carries `24/25/26/27/28`, the remote's carries
-   `23/26`): a code
+   `23/26/27/28`): a code
    outside the receiver's expected set — including any frame on a
    lane already closed — fails the read as a protocol error
    (§3.5.2).
@@ -192,14 +196,29 @@ Step by step:
     honors it with `close(1)` — its own stdout is the write side of
     the caller's pipeline, so a downstream `| program` sees EOF the
     moment the remote child's stdout closes (§3.5.1).
-13. **Stderr close, remote → master.** The child's stderr EOF: the
+13. **Stdout close, master → remote.** The master's local stdout
+     sink died (its flush `EPIPE` — main spec §4.3.7, P15): the
+     master emits the no-payload `StdoutClosed` frame (code `27`)
+     exactly once — the same code as the child's stdout EOF, one
+     meaning per direction (§3.5.2).  The remote closes the
+     child's stdout read end on it: the child's next write
+     `EPIPE`s and ends it with `SIGPIPE`, as a local pipeline ends
+     its writer.  No close frame goes back on the lane — the master
+     already knows; if the report wins the race against the
+     child's stdout EOF, the remote's lane simply never EOFs.
+14. **Stderr close, remote → master.** The child's stderr EOF: the
     same on the master's saved-stderr sink — the no-payload
     `StderrClosed` frame (code `28`). A close is once-and-final for
     its lane (lane monotonicity, §3.5.2): the parser's expected set
     shrinks with it, so a repeat — or any data on the closed lane —
     fails the read as a protocol error, never a no-op (§3.5.1,
     §3.5.4).
-14. **End.** The child dies: the death pipe wakes the remote's loop,
+15. **Stderr close, master → remote.** The master's saved-stderr
+     sink died: the same report on the child's stderr read end —
+     the no-payload `StderrClosed` frame (code `28`), exactly once
+     (the mechanics of step 13, one meaning per direction,
+     §3.5.2).
+16. **End.** The child dies: the death pipe wakes the remote's loop,
     one non-blocking `waitpid` takes the status, the remote returns
     it — the channel's read ends die with the process, and the
     channel goes EOF. The proxy exits with the session status (the
@@ -488,10 +507,14 @@ The frame type is **direction-specific**: each code has exactly one
 meaning per direction, and each direction is a separate byte stream
 (the master's proxy in/out, the remote's `0`/`1`), so each receiver
 sees a fixed, disjoint subset of the codes — the demux at each end is
-by code.  Code `26` travels both ways, with a different meaning in
-each direction: the master's `StdinClosed` is its TTY EOF, the
-remote's `StdinClosed` is the report that the child closed its own
-stdin.
+by code.  Codes `26`, `27`, and `28` each travel both ways, with a
+different meaning in each direction: the master's `StdinClosed` is its
+TTY EOF, the remote's `StdinClosed` is the report that the child
+closed its own stdin; the remote's `StdoutClosed`/`StderrClosed` are
+the child's stdout/stderr EOF, the master's are the reports that its
+local sinks died (its local stdout, its saved stderr) — on which the
+remote closes the child's matching read end, so the child's next
+write `EPIPE`s (local pipe semantics, steps 13/15).
 
 | Code | Frame | Direction | Payload |
 |---|---|---|---|
@@ -499,18 +522,20 @@ stdin.
 | `24` | `StdoutData` | remote → master | the child's stdout bytes |
 | `25` | `StderrData` | remote → master | the child's stderr bytes |
 | `26` | `StdinClosed` | both — one meaning per direction | none — the TTY EOF (master → remote); the child closed its own stdin (remote → master) |
-| `27` | `StdoutClosed` | remote → master | none — the child's stdout EOF |
-| `28` | `StderrClosed` | remote → master | none — the child's stderr EOF |
+| `27` | `StdoutClosed` | both — one meaning per direction | none — the child's stdout EOF (remote → master); the master's local stdout sink died (master → remote) |
+| `28` | `StderrClosed` | both — one meaning per direction | none — the child's stderr EOF (remote → master); the master's saved-stderr sink died (master → remote) |
 
 No signal lane crosses the channel (main spec §4.3.6): the child's
 data codes (`24/25`) flow remote → master only, and the keyboard code
 (`23`) flows master → remote only.  Each receiver's parser starts at
 its full set — the master's channel input at `{24, 25, 26, 27, 28}`
 (the `26` lane is close-only: a report, with no data frame of its
-own), the remote's at `{23, 26}` — and the sets are **stateful**: a
-close frame drops its lane's codes (the data code and the close code
-itself) from the set, and a code outside the current set fails the
-read as a **protocol error**.
+own), the remote's at `{23, 26, 27, 28}` (the `27`/`28` lanes are
+close-only too: the master's local-sink-death reports, with no data
+frame of their own) — and the sets are **stateful**: a close frame
+drops its lane's codes (the data code and the close code itself) from
+the set, and a code outside the current set fails the read as a
+**protocol error**.
 
 **Lane monotonicity (protocol invariant).** Each close frame is
 emitted at most once and is final for its lane: on the master,
@@ -518,13 +543,17 @@ emitted at most once and is final for its lane: on the master,
 `StderrClosed` is never followed by `StderrData` or `StderrClosed`,
 and the child-stdin-close report (`StdinClosed`) is never followed by
 another `StdinClosed`; on the remote, `StdinClosed` is never followed
-by `StdinData` or `StdinClosed`.  The lanes are independent — a close
-on one never constrains the other. A correct peer never violates this
-— the remote emits each close exactly once, on its source's EOF, and
-the child-stdin-close report exactly once, on the child's stdin EOF;
-the master emits `StdinClosed` exactly once, on TTY EOF — so the
-stateful set guards channel corruption and bugs, in the same spirit
-as the length cap (§3.5.4).
+by `StdinData` or `StdinClosed`, and each sink-death report
+(`StdoutClosed`, `StderrClosed`) is final on its own lane too.  The
+lanes are independent — a close on one never constrains the other.
+A correct peer never violates this — the remote emits `StdoutClosed`
+and `StderrClosed` exactly once, on their source's EOF, and the
+child-stdin-close report exactly once, on the child's stdin EOF; the
+master emits `StdinClosed` exactly once, on TTY EOF, and each
+sink-death report exactly once, on its sink's death (the demotion
+fires once, behind the sink's liveness flag, main spec §4.3.7 P15) —
+so the stateful set guards channel corruption and bugs, in the same
+spirit as the length cap (§3.5.4).
 
 #### 3.5.3 Byte-level examples
 
@@ -565,8 +594,8 @@ The remote sending `Hello\n` as `StdoutData` (code `24` = `0x18`):
   pre-existing contents (never more), so it always resolves — or ends
   in `EPIPE` on a dead peer.  While a frame is in flight the
   back-pressure stays in the kernel (the child blocks on a full pipe;
-  the master's terminal in the line discipline) — the source
-  exclusion above is the flow control.
+  the master's terminal in the line discipline) — the source exclusion above is
+  the flow control.
 * **The local sinks are `poll`-driven non-blocking writes.** The
   remote's child-stdin write end and the master's two local sinks are
   `O_NONBLOCK`; their bytes leave on the sink's `POLLOUT` wake from a
@@ -587,7 +616,7 @@ The remote sending `Hello\n` as `StdoutData` (code `24` = `0x18`):
   entry asks for HUP only — every reader of the child's stdin gone —
   and the close is reported to the master as code `26` (remote →
   master, §3.5.2); one poll entry per fd per wait, the event asked
-  for changing with the pending state (main spec §4.4.6).
+  changing with the pending state (main spec §4.4.6).
 * **Over-read cap.** The parser reads the payload *only as much as is
   present*, never more than the declared length — a `read` of
   `remaining` returns at most `remaining`, so one chunk cannot spill

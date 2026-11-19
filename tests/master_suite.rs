@@ -369,6 +369,85 @@ fn m6_slow_sink_fidelity() {
     }
 }
 
+/// M6b: reader death mid-stream (the F2 demotion + sink close report).
+/// The caller's stdout reader dies after ~5 KiB (the read end is
+/// dropped), so the master's sink-0 flush EPIPEs — P15 demotes the
+/// sink and owes the close report (code 27, master to remote).  The
+/// remote closes the child's stdout read end; the child's writer
+/// EPIPEs at its next write (SIGPIPE — local pipe semantics) and the
+/// session settles on the shell status 128+13 = 141 — promptly, no
+/// hang on the dead sink, and no relay past the reader's death.
+/// The child's stream (4 MiB) far exceeds the relay chain's pipe
+/// buffers in sum (three 64 KiB pipes), so the child's writer is
+/// still alive and blocked mid-write when the reader dies — the
+/// close report finds a live writer to EPIPE.  A stream small
+/// enough to land in those buffers would let the child exit 0
+/// first, and the session would settle on that status instead of
+/// 141.
+#[test]
+fn m6b_reader_death_demotion() {
+    use std::io::Read;
+    let lane = lane();
+    let mut m = start_master(
+        Some(&lane),
+        &[binary().to_string()],
+        &[],
+        "fakevm",
+        &["bash", "-c", "head -c 4000000 /dev/zero | tr '\\0' a"],
+        &[],
+        None,
+        true, // keep_stdin: the session ends on the child's exit
+    );
+    let mut out_pipe = m.child.stdout.take().expect("stdout pipe");
+    let err_pipe = m.child.stderr.take().expect("stderr pipe");
+    let de = drain_thread(err_pipe, Duration::ZERO);
+    // let ~5 KiB flow, then drop the read end (the reader died)
+    let mut got = 0usize;
+    let mut buf = [0u8; 5120];
+    loop {
+        match out_pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                got += n;
+                if got >= 5000 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let t0 = Instant::now();
+    drop(out_pipe); // close the read end: the master's sink-0 flush EPIPEs (P15)
+    match wait_master(&mut m, s(30.0)) {
+        Ok(rc) => {
+            let dt = t0.elapsed();
+            let err = de.join().unwrap_or_default();
+            assert_eq!(
+                rc,
+                141,
+                "M6b reader-death: the child's writer must EPIPE (SIGPIPE, \
+                 128+13 = 141) once the master's sink is dead, got {rc}, lane={}",
+                lane.display()
+            );
+            assert!(
+                dt < s(2.0),
+                "M6b reader-death: the session must end promptly after the \
+                 reader dies, not relay until who knows when, dt={dt:?}, lane={}",
+                lane.display()
+            );
+            assert!(
+                err.is_empty(),
+                "M6b reader-death: stream 1 must be empty, err={:?}",
+                &err[..err.len().min(40)]
+            );
+        }
+        Err(e) => {
+            let _ = de.join();
+            panic!("M6b reader-death: {e} (lane={})", lane.display());
+        }
+    }
+}
+
 /// M7: 16 MiB bidirectional echo (the large-scale check for the
 /// bidirectional pipe-pair lock, section 4.3.7).  The remote child is
 /// `cat`: every byte the caller feeds the master's keyboard rides a

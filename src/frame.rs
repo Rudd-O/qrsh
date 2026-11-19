@@ -18,9 +18,10 @@
 //!   * the session's frames leave by the 0-or-1 incremental sender
 //!     below — one frame in flight per direction, `write_some`-driven,
 //!     one chunk per `poll` POLLOUT wake; the source of the channel
-//!     frames is out of the poll list while a frame is in flight (the
-//!     flow control keeps the back-pressure in the kernel, not in
-//!     qrsh memory);
+//!     frames is
+//!     out of the poll list while a frame is in flight (the flow
+//!     control keeps the back-pressure in the kernel, not in qrsh
+//!     memory);
 //!   * the source of the channel frames (the master's TTY; the
 //!     remote's child output) is read by the source read below — one
 //!     poll-driven read per wake, capped at `MAX_MUX_READ`; the
@@ -631,20 +632,18 @@ fn session_code_name(code: u8) -> &'static str {
 /// close code, live until the lane's close frame arrives.  A lane may
 /// be close-only — `data` is 0 (no data code of its own): the master's
 /// channel input carries the remote's child-stdin-close report (code
-/// 26, remote to master) on such a lane, with no matching data code
-/// (wire spec section 3.5.2, one meaning per direction).  Lane
-/// monotonicity (wire spec section 3.5): the close is once-and-final
-/// — it drops BOTH codes from the set; any later frame of either is
-/// the protocol error the sessions apply (port design section 10).
+/// 26, remote to master) on such a lane, with no matching data code;
+/// the remote's channel input carries the master's local-sink-death
+/// reports (codes 27/28, master to remote) on two more (wire spec
+/// section 3.5.2, one meaning per direction).  Lane monotonicity
+/// (wire spec section 3.5): the close is once-and-final — it drops
+/// BOTH codes from the set; any later frame of either is the protocol
+/// error the sessions apply (port design section 10).
 #[derive(Clone, Copy)]
 struct Lane {
-    /// The lane's data code — 0 for a lane without a data code
-    /// (close-only, or a dead placeholder).
+    /// The lane's data code — 0 for a close-only lane.
     data: u8,
-    /// The lane's close code.
     close: u8,
-    /// Live until the lane's close frame arrives — a `false` lane
-    /// selects no code.
     live: bool,
 }
 
@@ -691,7 +690,9 @@ pub struct SessionParser {
     /// remote's child output (the stdout and stderr lanes) plus the
     /// close-only stdin lane (the child-stdin-close report, code 26,
     /// remote to master); the remote's channel input is the master's
-    /// keyboard (the stdin lane).
+    /// keyboard (the stdin lane) plus two close-only lanes — the
+    /// master's local-sink-death reports (code 27 the local stdout,
+    /// code 28 the saved stderr, master to remote).
     lanes: [Lane; 3],
     phase: Phase,
 }
@@ -728,9 +729,13 @@ impl SessionParser {
     }
 
     /// The remote's channel input (master to remote): the master's
-    /// keyboard — the `StdinData`/`StdinClosed` lane (the data codes
-    /// 24/25 stay out of this direction's set: the child's output
-    /// only ever flows remote to master).
+    /// keyboard — the `StdinData`/`StdinClosed` lane — plus two
+    /// close-only lanes: the master's local-sink-death reports, code
+    /// 27 (the local stdout died — the remote closes the child's
+    /// stdout read end, the child's next write EPIPEs) and code 28
+    /// (the saved stderr died — the child's stderr read end).  The
+    /// data codes 24/25 stay out of this direction's set: the child's
+    /// output only ever flows remote to master.
     pub fn remote() -> Self {
         SessionParser {
             lanes: [
@@ -740,17 +745,16 @@ impl SessionParser {
                     live: true,
                 },
                 Lane {
-                    // a dead placeholder — the fixed array has room
-                    // for two more lanes than this direction needs
+                    // close-only: the local-stdout-death report
                     data: 0,
-                    close: 0,
-                    live: false,
+                    close: u8::from(TLVFrameCode::StdoutClosed),
+                    live: true,
                 },
                 Lane {
-                    // a dead placeholder (the second spare slot)
+                    // close-only: the saved-stderr-death report
                     data: 0,
-                    close: 0,
-                    live: false,
+                    close: u8::from(TLVFrameCode::StderrClosed),
+                    live: true,
                 },
             ],
             phase: Phase::Code,
@@ -1309,6 +1313,106 @@ mod tests {
     }
 
     #[test]
+    fn stdin_closed_is_bidirectional_and_once_per_lane() {
+        use std::io::Write;
+        // code 26 has one meaning per direction: the remote to master
+        // child-stdin-close report rides the master's close-only lane
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        let mut parser = SessionParser::master();
+        wr.write_all(&[26, 0, 0, 0]).unwrap();
+        assert!(matches!(parser.step(rd), Ok(None))); // the code
+        match parser.step(rd) {
+            Ok(Some(SessionFrame::StdinClosed)) => {}
+            other => panic!("expected StdinClosed on the master lane, got {other:?}"),
+        }
+        // the report is once-and-final on its lane: the repeat is a
+        // protocol error
+        wr.write_all(&[26, 0, 0, 0]).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 26),
+            other => panic!("expected UnknownFrameCode for the repeat 26, got {other:?}"),
+        }
+        // the keystroke data code (23) is out of the master's set —
+        // the keystroke direction is master to remote
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        let mut parser = SessionParser::master();
+        wr.write_all(&[23, 0, 0, 1, b'k']).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 23),
+            other => panic!("expected UnknownFrameCode for 23 on the master lane, got {other:?}"),
+        }
+        // the remote's lane keeps its own 26 — the TTY EOF (master to
+        // remote), once-and-final there too; and a code-0 byte is out
+        // of every set (the close-only lane's zero data code does not
+        // select it)
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        let mut parser = SessionParser::remote();
+        wr.write_all(&[26, 0, 0, 0]).unwrap();
+        assert!(matches!(parser.step(rd), Ok(None))); // the code
+        match parser.step(rd) {
+            Ok(Some(SessionFrame::StdinClosed)) => {}
+            other => panic!("expected StdinClosed on the remote lane, got {other:?}"),
+        }
+        wr.write_all(&[26, 0, 0, 0]).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 26),
+            other => panic!("expected UnknownFrameCode for the repeat 26, got {other:?}"),
+        }
+        wr.write_all(&[0, 0, 0, 0]).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 0),
+            other => panic!("expected UnknownFrameCode for code 0, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sink_close_reports_are_once_per_lane_on_the_remote() {
+        use std::io::Write;
+        // codes 27/28, master to remote: the master's local-sink-death
+        // reports ride the remote's two close-only lanes, each
+        // once-and-final (lane monotonicity)
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        let mut parser = SessionParser::remote();
+        wr.write_all(&[27, 0, 0, 0]).unwrap();
+        assert!(matches!(parser.step(rd), Ok(None))); // the code
+        match parser.step(rd) {
+            Ok(Some(SessionFrame::StdoutClosed)) => {}
+            other => panic!("expected StdoutClosed on the remote lane, got {other:?}"),
+        }
+        wr.write_all(&[27, 0, 0, 0]).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 27),
+            other => panic!("expected UnknownFrameCode for the repeat 27, got {other:?}"),
+        }
+        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+        let mut parser = SessionParser::remote();
+        wr.write_all(&[28, 0, 0, 0]).unwrap();
+        assert!(matches!(parser.step(rd), Ok(None))); // the code
+        match parser.step(rd) {
+            Ok(Some(SessionFrame::StderrClosed)) => {}
+            other => panic!("expected StderrClosed on the remote lane, got {other:?}"),
+        }
+        wr.write_all(&[28, 0, 0, 0]).unwrap();
+        match parser.step(rd) {
+            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 28),
+            other => panic!("expected UnknownFrameCode for the repeat 28, got {other:?}"),
+        }
+        // the child's data codes stay out of this direction's set:
+        // 24/25 flow remote to master only
+        for code in [24u8, 25] {
+            let (rd, _rd_keep, mut wr) = pipe_rd_wr();
+            let mut parser = SessionParser::remote();
+            wr.write_all(&[code, 0, 0, 1, b'z']).unwrap();
+            match parser.step(rd) {
+                Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, code),
+                other => panic!(
+                    "expected UnknownFrameCode for {code} on the remote lane, got {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn parser_eof_mid_frame_is_the_channel_end() {
         use std::io::Write;
         // EOF at a frame boundary
@@ -1459,59 +1563,6 @@ mod tests {
             Ok(Either::Right(_)) => {}
             Ok(Either::Left(_)) => panic!("expected the EOF, got the data frame"),
             Err(e) => panic!("expected the EOF, got errno {e}"),
-        }
-    }
-
-    #[test]
-    fn stdin_closed_is_bidirectional_and_once_per_lane() {
-        use std::io::Write;
-        // code 26 has one meaning per direction: the remote to master
-        // child-stdin-close report rides the master's close-only lane
-        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
-        let mut parser = SessionParser::master();
-        wr.write_all(&[26, 0, 0, 0]).unwrap();
-        assert!(matches!(parser.step(rd), Ok(None))); // the code
-        match parser.step(rd) {
-            Ok(Some(SessionFrame::StdinClosed)) => {}
-            other => panic!("expected StdinClosed on the master lane, got {other:?}"),
-        }
-        // the report is once-and-final on its lane: the repeat is a
-        // protocol error
-        wr.write_all(&[26, 0, 0, 0]).unwrap();
-        match parser.step(rd) {
-            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 26),
-            other => panic!("expected UnknownFrameCode for the repeat 26, got {other:?}"),
-        }
-        // the keystroke data code (23) is out of the master's set —
-        // the keystroke direction is master to remote
-        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
-        let mut parser = SessionParser::master();
-        wr.write_all(&[23, 0, 0, 1, b'k']).unwrap();
-        match parser.step(rd) {
-            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 23),
-            other => panic!("expected UnknownFrameCode for 23 on the master lane, got {other:?}"),
-        }
-        // the remote's lane keeps its own 26 — the TTY EOF (master to
-        // remote), once-and-final there too; and a code-0 byte is out
-        // of every set (the close-only lane's zero data code does not
-        // select it)
-        let (rd, _rd_keep, mut wr) = pipe_rd_wr();
-        let mut parser = SessionParser::remote();
-        wr.write_all(&[26, 0, 0, 0]).unwrap();
-        assert!(matches!(parser.step(rd), Ok(None))); // the code
-        match parser.step(rd) {
-            Ok(Some(SessionFrame::StdinClosed)) => {}
-            other => panic!("expected StdinClosed on the remote lane, got {other:?}"),
-        }
-        wr.write_all(&[26, 0, 0, 0]).unwrap();
-        match parser.step(rd) {
-            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 26),
-            other => panic!("expected UnknownFrameCode for the repeat 26, got {other:?}"),
-        }
-        wr.write_all(&[0, 0, 0, 0]).unwrap();
-        match parser.step(rd) {
-            Err(FrameReadError::UnknownFrameCode { got }) => assert_eq!(got, 0),
-            other => panic!("expected UnknownFrameCode for code 0, got {other:?}"),
         }
     }
 }

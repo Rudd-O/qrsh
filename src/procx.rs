@@ -742,6 +742,20 @@ pub fn ignore_sigpipe() {
     }
 }
 
+/// The child-side counterpart of `ignore_sigpipe` (section 4.5,
+/// invariant 6): the `SIG_IGN` above is inherited across the `fork`
+/// and — unlike a caught handler — an IGNORED disposition survives
+/// the `execve`.  Reset `SIGPIPE` to the default disposition in the
+/// child before its `execve`, so the user command's own write into a
+/// gone reader (wire spec section 3.5.2, codes 27/28 — the master's
+/// local sink died) ends it with the signal, exactly as a local
+/// pipeline ends its writer.
+pub fn sigpipe_default() {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 /// Invariant: the syslog datagram socket of the log emu (one per
 /// process, best-effort): a `AF_UNIX` dgram socket connected to
 /// `/dev/log`, with the `journald` socket as the fallback candidate.

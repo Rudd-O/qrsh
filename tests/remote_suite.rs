@@ -359,14 +359,20 @@ fn t6_chunking() {
 // child still alive, the channel EOF (the `Eof` action) settles P6
 // -> 124, dropping the pending with the settle.  The blocking
 // `write_all` shape this replaces would have blocked in the second
-// burst's write until the child's `sleep 5` ended, then settled P5
-// with the child's status 0 — so `rc == 124` (and the prompt dt) is
-// what the pending-flush fix must produce.
+// burst's write until the child's `sleep 20` ended, then settled P5
+// with the child's status 0 — so `rc == 124` (and the dt under 15 s)
+// is what the pending-flush fix must produce.  The child sleeps 20 s
+// on purpose: the driver's burst-2 write (and the `Eof` close after
+// it) completes only when the remote has consumed the whole of
+// burst-1, so a multi-second scheduling delay under load pushes the
+// close back; with a shorter sleep that delay lands the close after
+// the child's death, and the P5 settle it produces is indistinguishable
+// from the blocking-write regression this test guards.
 #[test]
 fn t6b_keyboard_backpressure() {
     let burst = vec![0u8; 64 * 1024 - 4]; // one MAX_MUX_READ
     let r = drive_remote(basic(
-        &["bash", "-c", "echo hello; sleep 5"],
+        &["bash", "-c", "echo hello; sleep 20"],
         vec![
             Action::Io(0, burst.clone()),
             Action::Sleep(s(0.5)),
@@ -386,8 +392,8 @@ fn t6b_keyboard_backpressure() {
         r.rc
     );
     assert!(
-        r.dt < 3.0,
-        "the P6 settle must be prompt, not waiting on the child's `sleep 5`: {:.2} s",
+        r.dt < 15.0,
+        "the P6 settle must be prompt, not waiting on the child's `sleep 20`: {:.2} s",
         r.dt
     );
     let s0 = streamed(&frames, 0);
@@ -576,6 +582,116 @@ fn t8b_child_closes_stdin_with_pending_flush() {
         report,
         1,
         "exactly one stream-2 close (the report owed by the P9 demotion), got {report}"
+    );
+}
+
+// T9: the sink-death report, the stdout half (wire spec section
+// 3.5.2, code 27, master to remote).  The driver's stream-0 close
+// frame is the master's local-stdout-death report: the remote closes
+// the child's stdout read end, and the child's next write EPIPEs
+// (SIGPIPE — local pipe semantics, the master's reader being gone).
+// The session settles on the child's status 128+13 (141) — promptly,
+// not after the loop's remaining rounds.  No stream-0 close frame
+// comes back: the lane's read end was closed by the remote on the
+// report, never EOF'd, so the remote's own EOF path (the only sender
+// of that close) never fires; the master already knew.
+#[test]
+fn t9_stdout_sink_death_report() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "while :; do echo line; sleep 0.1; done"],
+        vec![
+            Action::Sleep(s(0.5)),
+            Action::Close(1), // stream-0 close = code 27, the sink-0 report
+            Action::Sleep(s(1.0)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t9");
+    reply_ok(&r, "t9");
+    let (ret, frames) = frames_of(&r, "t9");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc,
+        141,
+        "the child's next write must EPIPE (SIGPIPE, 128+13 = 141) \
+         once the sink is dead, got {}",
+        r.rc
+    );
+    assert!(
+        r.dt < 2.0,
+        "the session must end promptly after the sink death, not relay \
+         until who knows when: {:.2} s",
+        r.dt
+    );
+    // the relay stops at the sink's death: only the lines already
+    // in flight when the close landed (0.5 s of 0.1-s rounds) — the
+    // loop's remaining rounds never happen
+    let s0 = streamed(&frames, 0);
+    let lines = s0.windows(5).filter(|w| *w == b"line\n").count();
+    assert!(
+        (1..20).contains(&lines),
+        "the relay must be bounded by the sink's death (lines = {lines}, \
+         stream 0 = {:?})",
+        String::from_utf8_lossy(&s0[..s0.len().min(128)])
+    );
+    assert!(
+        !has_close(&frames, 0),
+        "a stream-0 close must not come back (the master already knew)"
+    );
+}
+
+// T9b: the sink-death report, the stderr half (wire spec section
+// 3.5.2, code 28, master to remote).  The driver's stream-1 close
+// frame is the master's saved-stderr-death report: the remote closes
+// the child's stderr read end, the child's next write EPIPEs
+// (SIGPIPE, 141), and the session settles on the child's status.
+// The child's stdout pipe still EOFs on the child's death, so the
+// stream-0 close comes back from the remote's own EOF path — no
+// stream-1 close does: that lane's read end was closed by the
+// report, never EOF'd.
+#[test]
+fn t9b_stderr_sink_death_report() {
+    let r = drive_remote(basic(
+        &["bash", "-c", "while :; do echo err >&2; sleep 0.1; done"],
+        vec![
+            Action::Sleep(s(0.5)),
+            Action::Close(2), // stream-1 close = code 28, the sink-1 report
+            Action::Sleep(s(1.0)),
+            Action::Eof,
+        ],
+    ))
+    .expect("drive t9b");
+    reply_ok(&r, "t9b");
+    let (ret, frames) = frames_of(&r, "t9b");
+    assert_eq!(ret, 0, "confirmation code {ret}, expected 0");
+    assert_eq!(
+        r.rc,
+        141,
+        "the child's next stderr write must EPIPE (SIGPIPE, \
+         128+13 = 141) once the sink is dead, got {}",
+        r.rc
+    );
+    assert!(
+        r.dt < 2.0,
+        "the session must end promptly after the sink death: {:.2} s",
+        r.dt
+    );
+    let s1 = streamed(&frames, 1);
+    let lines = s1.windows(4).filter(|w| *w == b"err\n").count();
+    assert!(
+        (1..20).contains(&lines),
+        "the relay must be bounded by the sink's death (lines = {lines}, \
+         stream 1 = {:?})",
+        String::from_utf8_lossy(&s1[..s1.len().min(128)])
+    );
+    assert!(
+        has_close(&frames, 0),
+        "the child's stdout must EOF on its death and close from the \
+         remote's own path"
+    );
+    assert!(
+        !has_close(&frames, 1),
+        "a stream-1 close must not come back (the master already knew)"
     );
 }
 

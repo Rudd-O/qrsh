@@ -918,6 +918,18 @@ impl Session {
         // the saved stderr
         let mut out_pending: Option<SinkPending> = None;
         let mut err_pending: Option<SinkPending> = None;
+        // the sink close reports (wire spec section 3.5.2, codes
+        // 27/28, master to remote): owed by the P15 demotions — the
+        // dead sink's death leaves to the remote, which closes the
+        // child's matching read end so the child's next write
+        // EPIPEs (local pipe semantics).  The demotion fires on the
+        // sink's flush wake, which need not see the outbound slot
+        // free (a keyboard frame in flight), so the report waits for
+        // the consumption point after the in-flight advance; at most
+        // one report per lane per session (the demotion fires once,
+        // behind the sink's liveness flag)
+        let mut out_close_report_pending = false;
+        let mut err_close_report_pending = false;
 
         loop {
             log::master_debug("Loop iteration");
@@ -1000,6 +1012,39 @@ impl Session {
                 }
             }
 
+            // the sink close reports — one per wake while the slot is
+            // empty (the advance above may have just freed it): the
+            // demoted sink's death leaves to the remote, which closes
+            // the child's matching read end (wire spec section 3.5.2,
+            // codes 27/28, master to remote).  Fixed order — the
+            // reports close different child fds and interact with
+            // nothing
+            if sender.empty() && (out_close_report_pending || err_close_report_pending) {
+                let out = out_close_report_pending;
+                if out {
+                    out_close_report_pending = false;
+                } else {
+                    err_close_report_pending = false;
+                }
+                log::master_debug(if out {
+                    "reporting local sink 0 dead to remote"
+                } else {
+                    "reporting local sink 1 dead to remote"
+                });
+                sender = match sender {
+                    frame::FrameWriter::Empty(e) => {
+                        if out {
+                            e.frame_stdout(frame::StdoutClosed)
+                        } else {
+                            e.frame_stderr(frame::StderrClosed)
+                        }
+                    }
+                    frame::FrameWriter::InFlight(_) => {
+                        unreachable!("prepare on a filled slot — the slot check above is broken")
+                    }
+                };
+            }
+
             // Stdout of the master is writable now.
             // Invariant: this can only ever be true if there is pending
             // standard output coming from the remote to write to stdout.
@@ -1011,7 +1056,8 @@ impl Session {
             // full pipe returns a short count instead of blocking the
             // loop; the deferred close (P16) leaves only after the
             // bytes; an `EPIPE` is the P15 demotion (close + drop,
-            // debug `local sink <n> dead`, continue — never fatal)
+            // debug `local sink <n> dead`, owe the sink close
+            // report, continue — never fatal)
             if list[1].is_some_and(|e| e.ready) {
                 if let Some(p) = out_pending.take() {
                     match procx::write_some(1, &p.buf[p.off..]) {
@@ -1034,10 +1080,14 @@ impl Session {
                         Err(_) => {
                             // P15: the sink died (its reader is
                             // gone) — demote it, drop the pending,
-                            // continue — never fatal
+                            // owe the close report: the remote
+                            // closes the child's stdout read end on
+                            // it, the child's next write EPIPEs
+                            // (local pipe semantics)
                             log::master_debug("local sink 0 dead");
                             procx::close(1);
                             stdout_live = false;
+                            out_close_report_pending = true;
                         }
                     }
                 }
@@ -1069,10 +1119,14 @@ impl Session {
                         Err(_) => {
                             // P15: the sink died (its reader is
                             // gone) — demote it, drop the pending,
-                            // continue — never fatal
+                            // owe the close report: the remote
+                            // closes the child's stderr read end on
+                            // it, the child's next write EPIPEs
+                            // (local pipe semantics)
                             log::master_debug("local sink 1 dead");
                             procx::close(self.saved_stderr);
                             stderr_live = false;
+                            err_close_report_pending = true;
                         }
                     }
                 }
