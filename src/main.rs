@@ -4,7 +4,7 @@
 //! the master (on the calling VM) and the remote role (on the called
 //! VM).  Role dispatch: `-s` first means the remote probe form
 //! (`qrsh -s [-d]` with no trailing tokens — the session
-//! command rides the channel, wire spec section 3.3; the pinned probe
+//! command rides the channel, wire spec section 3.3; the fixed probe
 //! contract, spec section 4.4.1); anything else is the master CLI
 //! (`qrsh [-d] --exe <path>] <vm> <cmd...>`; the `--exe`
 //! artifact source is probe-only, spec section 4.3.2).
@@ -12,7 +12,7 @@
 //! Top-level catch-all (spec section 4.1): an unhandled panic becomes
 //! one line to stderr (the master end adds the syslog line; the remote
 //! end adds one only when `-d` was set) and exit 124 — the top-level
-//! handler the spec pins (exit 124 + report).  The panic policy is
+//! handler the spec fixes (exit 124 + report).  The panic policy is
 //! unwind (the section 4.7 choice, declared in Cargo.toml), caught here;
 //! every normal terminal status is converted exactly once, at the
 //! single status point (section 4.7), before `std::process::exit`.
@@ -38,10 +38,11 @@ enum Role {
     Remote,
 }
 
-/// CLI dispatch shape (section 4.1): `-s` as the first token pins the
-/// remote probe form; everything else is the master.  Recomputed from
-/// argv by the catch-all after a panic (the unwind happened inside or
-/// around dispatch — the role is always knowable from argv alone).
+/// CLI dispatch shape (section 4.1): `-s` as the first token selects
+/// the remote probe form; everything else is the master.  Recomputed
+/// from argv by the catch-all after a panic (the unwind happened
+/// inside or around dispatch — the role is always knowable from argv
+/// alone).
 fn role_of(args: &[OsString]) -> Role {
     if args.first().is_some_and(|a| a == "-s") {
         Role::Remote

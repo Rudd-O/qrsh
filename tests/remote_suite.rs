@@ -20,12 +20,12 @@ use common::{
 };
 
 // psn: what a remote `ps` must show mid-session (spec section 5.5,
-// the native pin -- the launch form IS the minimal form, and the
+// the native check -- the launch form IS the minimal form, and the
 // session command does not ride argv at all, in-channel, wire
 // spec section 3.3):
 //   /proc/<pid>/cmdline == `qrsh -s -d` (byte-exact -- the command
 //       is invisible to `ps`, no rewritten text either)
-//   /proc/<pid>/comm    == `qrsh`, the pinned runtime identity
+//   /proc/<pid>/comm    == `qrsh`, the fixed runtime identity
 //       (section 4.2; the kernel 15-char `comm` budget is not
 //       involved -- the name fits, no truncation)
 const PSN_CMDLINE: &[u8] = b"qrsh\0-s\0-d\0";
@@ -238,8 +238,8 @@ fn t2_inbound_stream1_discarded() {
     tidy_reported_pid(&frames, &ours, &ours, "t2");
 }
 
-// T3: THE INCIDENT in its minimal form  --  a grand-child (tail) pins
-// the output pipes yet the session must end in < 2 s with rc 5.  The
+// T3: THE INCIDENT in its minimal form  --  a grand-child (tail) holds
+// the output pipes open yet the session must end in < 2 s with rc 5.  The
 // command's `echo $!` is this case's own pid probe for the orphan
 // tidy below (the grand-child tail outlives the child by design).
 #[test]
@@ -696,7 +696,7 @@ fn t9b_stderr_sink_death_report() {
 }
 
 // tsig: THE STATUS CONVENTION (spec section 4.7 status note; local
-// pin of T9/T13 without Qubes): a child that dies BY SIGNAL must be
+// check of T9/T13 without Qubes): a child that dies BY SIGNAL must be
 // reported to the caller as the shell convention 128+signum --
 // converted at the tool's single exit boundary.  137 == 128 + SIGKILL.
 #[test]
@@ -758,9 +758,9 @@ fn p10_channel_loss_spin() {
 // psn: what a local `ps` sees on the remote mid-session (spec
 // section 5.5): the launch IS the minimal form, and the session
 // command does not ride argv at all (in-channel, wire spec section 3.3), so
-// the case pins the native short identity -- /proc/<pid>/cmdline
+// the case checks the native short identity -- /proc/<pid>/cmdline
 // must read exactly `qrsh -s -d` (the command is invisible to `ps`)
-// and /proc/<pid>/comm the pinned name `qrsh`.  The case launches
+// and /proc/<pid>/comm the fixed name `qrsh`.  The case launches
 // the bare argv[0] the helper's `exec -a` delivers; the remote
 // outlives the child so the driver gets a window to read the memory.
 #[test]

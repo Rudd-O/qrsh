@@ -75,7 +75,7 @@ pub(crate) enum Outcome {
 //     signum); otherwise → 1 (defensive).
 //
 // Signal deaths surface as 130 (SIGINT), 137 (SIGKILL), … — the
-// `tsig` probe pins 137 against this boundary.  The panic policy is
+// `tsig` probe checks 137 against this boundary.  The panic policy is
 // unwind (the section 4.7 choice, declared in Cargo.toml): the
 // catch-all is its own `Code(124)` flow, not a bypass of this point.
 impl From<Outcome> for u8 {
@@ -103,7 +103,7 @@ mod tests {
     use crate::procx::WaitStatus;
 
     #[test]
-    fn pins() {
+    fn outcome_conversions() {
         // the tsig probe: a SIGKILL'd child reports 137, never 247
         assert_eq!(u8::from(Outcome::Child(WaitStatus::Signaled(9))), 137);
         assert_eq!(u8::from(Outcome::Child(WaitStatus::Signaled(2))), 130);

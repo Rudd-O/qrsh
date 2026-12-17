@@ -146,8 +146,8 @@ fn m3_proxy_kill_137() {
     );
     // the chain being up proves the fork, not the confirmation: the
     // remote writes its SpawnConfirmation only after fork + settle,
-    // and the pinned `Started <cmd>` line leaves after that frame
-    // (the remote's pinned order).  A kill that lands before the
+    // and the fixed `Started <cmd>` line leaves after that frame
+    // (the remote's fixed order).  A kill that lands before the
     // frame would settle 125 (the confirmation-phase EOF), not 137 —
     // so the kill waits for this remote's own Started line, scoped
     // by its pid (concurrent runs run the identical command)

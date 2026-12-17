@@ -221,7 +221,7 @@ pub fn master_main(args: &[OsString]) -> Outcome {
 // --- the typestate chain (section 4.3, one state per phase) ------------
 
 /// State 0 (initial): the role's own argv — nothing parsed yet, no
-/// identity pinned, no journal line out.
+/// identity set, no journal line out.
 struct Start<'a> {
     /// The master CLI face `qrsh [-d] [--exe <path>] <vm> <cmd...>`
     /// (section 4.3.1), minus the program name.
@@ -240,8 +240,8 @@ impl<'a> Protocol for Start<'a> {
             }
         };
 
-        // the runtime identity: both roles pin `comm` to `qrsh`
-        // (section 4.2 pin; the kernel `comm` budget is not involved —
+        // the runtime identity: both roles set `comm` to `qrsh`
+        // (section 4.2; the kernel `comm` budget is not involved —
         // the name fits)
         procx::prctl_set_name("qrsh");
         log::set_debug(parsed.debug);

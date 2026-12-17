@@ -655,7 +655,7 @@ fn decompose(st: libc::c_int) -> WaitStatus {
 }
 
 /// `prctl(PR_SET_NAME)` — the runtime identity of both roles is
-/// `qrsh` (section 4.2 pin:
+/// `qrsh` (section 4.2:
 /// `comm` reads `qrsh`; no truncation story — the name fits).
 /// Called exactly once per end (section 5.3 count = 2).
 pub fn prctl_set_name(name: &str) {

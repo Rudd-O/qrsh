@@ -646,7 +646,7 @@ fn t15_line(l: &str) -> bool {
         || l.contains("execve(")
 }
 
-/// The poll shape pin: `poll([ ... ], N, -1)` — one body, the
+/// The poll shape check: `poll([ ... ], N, -1)` — one body, the
 /// nfds count, the blocking sentinel.  Returns the nfds (the probe's
 /// group 1) when the call is fully blocking.
 fn poll_shape(line: &str) -> Option<u32> {

@@ -181,7 +181,7 @@ pub fn env_for(lane: Option<&Path>, extra: &[(&str, &str)]) -> Vec<(String, Stri
 // ------------------------------------------------------------------
 
 /// Spawn the master and return it mid-session.  `base` is the binary
-/// argv (normally the one pinned artifact), `flags` the
+/// argv (normally the one fixed artifact), `flags` the
 /// master's own switches, then `<vm>` and the remote command (the
 /// section 1.2 direct-exec form: no flag bounces the command to
 /// another carrier; the command rides the channel, not the argv).
@@ -941,7 +941,7 @@ pub struct DriveOpts {
     pub actions: Vec<Action>,
     pub deadline: Duration,
     /// Replacement argv (the psn case launches under the bare `qrsh`
-    /// name the helper's `exec -a` delivers); None is the pinned
+    /// name the helper's `exec -a` delivers); None is the fixed
     /// direct-exec form `[qrsh, -s, -d]`, no trailing tokens.
     pub argv: Option<Vec<String>>,
     /// Environment prepended sector-style (the psn case points PATH

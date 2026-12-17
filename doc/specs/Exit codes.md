@@ -10,7 +10,7 @@ the helper script's and the proxy's exit codes. Plane (a) is the
 whose stability is guaranteed across releases — a caller's program may
 branch on it. Plane (b) is the **machinery** that feeds (a); it is
 specified only as far as the settlements (§5) need it, and its values are
-pinned (by the wire spec) only where the protocol interop requires them.
+fixed (by the wire spec) only where the protocol interop requires them.
 It is the companion of `Main specification.md` and `Wire protocol.md`
 (same directory): the wire spec's §3.7 and the main spec's §4.7 are
 summaries that point here, and the source comments that name "the

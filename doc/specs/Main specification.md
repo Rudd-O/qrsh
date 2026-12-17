@@ -60,10 +60,10 @@ qrexec-client-vm <vm> qubes.VMShell      ── channel ──   qrsh -s [-d]
   the rest are the remote command (at least one argument required;
   otherwise a usage line and exit 124). `--exe <path>` names an alternative
   artifact source (§4.3.2) and is a probe-only override.
-* **Remote (pinned probe face):** `qrsh -s [-d]` — **no trailing tokens at
+* **Remote (fixed probe face):** `qrsh -s [-d]` — **no trailing tokens at
   all**. The session command rides the channel (§3.3), never the argv.
   Anything else is a usage error (one line to stderr, exit 124). This face
-  is a *pinned contract*: the local test suites launch it verbatim and
+  is a *fixed contract*: the local test suites launch it verbatim and
   speak the command handshake on their own pipes, so no bootstrap is ever
   in the local test path.
 
@@ -107,7 +107,7 @@ verification plan (section 5.5):
    single `return`/`break`, and the user command's descendants are
    orphaned, never group-killed (no `killpg`, §4.6).
 7. **Testability without Qubes.** The remote role is drivable over pipe
-   pairs alone (the pinned `-s` face), and the whole delivery lane —
+   pairs alone (the fixed `-s` face), and the whole delivery lane —
    helper, staged artifact, handshake, session — is runnable locally
    against a fake `qrexec-client-vm` harness (§5.5, L1–L3).
 
@@ -413,7 +413,7 @@ ellipsized at 80 characters — **display only, never load-bearing**.
 
 * Each role, at its start, sets the kernel process name
   (`prctl(PR_SET_NAME)`) to **`qrsh`** — the same name on both ends.
-  The pinned display is **`qrsh`** in `/proc/<pid>/comm`; the kernel's
+  The fixed display is **`qrsh`** in `/proc/<pid>/comm`; the kernel's
   15-byte `comm` budget is not involved, and no truncation occurs.
 * The remote's `/proc/<pid>/cmdline` is exactly `qrsh -s [-d]` —
   nothing longer, nothing rewritten: the command is invisible to the
@@ -440,7 +440,7 @@ The deliverable is, by default, **the running binary itself**:
 `open("/proc/self/exe", O_RDONLY | O_CLOEXEC | O_NOCTTY)`, drained to the
 end. Under `--exe <path>` the named file is read instead (arbitrary bytes
 in the path; `open(2)` is the only check) — a probe-only override that
-pins the corpus for the local bootstrap sandbox. Any miss — open
+fixes the corpus for the local bootstrap sandbox. Any miss — open
 failure, read failure, or an empty file — is the "cannot execute" class:
 one error line and exit **127**, before the proxy is born. The artifact's length `N` — the byte count of exactly this read,
 measured at run time, with no build-time length saved for it — is the
@@ -751,7 +751,7 @@ The remote role is the role that *is* the session binary on the called
 side: it is the one `exec`ed fileless by the helper (§3.2.1), with the
 channel as plain `0`/`1`.
 
-#### 4.4.1 The pinned probe face
+#### 4.4.1 The fixed probe face
 
 Parse: `qrsh -s [-d]` — exactly one token, `-s`, or two, `-s -d`;
 anything else is a usage error (one line to stderr,
@@ -1272,7 +1272,7 @@ language/history is no excuse to reach for the first kernel facility.
 The remote's total on-disk footprint during the session is **one
 unlinked inode**, owned by no path (§3.2.1): one private mode-0700
 directory under the workspace candidate list, a staged file made 0700,
-both removed **before** the session exec, with the artifact pinned on
+both removed **before** the session exec, with the artifact held open on
 fd 3 in between. The filesystem trace is one file and one directory that
 existed briefly, under no path, and no longer do, plus the ordinary
 page-cache lifetime of any read file (memory level, recorded, out of
@@ -1308,7 +1308,7 @@ qrsh (repo root)                 the crate (Cargo.toml + Cargo.lock);
                                  the distro RPM build (qrsh.spec, cargo-rpm
                                  macros) works on this same tree
   Cargo.toml                     deps: libc (0.2 series; the committed
-                                 lockfile pins the exact version for the
+                                 lockfile fixes the exact version for the
                                  repo builds — 0.2.174). Nothing else.
   src/
     main.rs                      entry: SIGPIPE ignore, the process-start
@@ -1345,10 +1345,10 @@ qrsh (repo root)                 the crate (Cargo.toml + Cargo.lock);
     procx.rs                     the one unsafe enclosure (§5.2): every
                                  syscall and every unsafe block of the
                                  whole program
-    remote.rs                    the remote role (§4.4): the pinned face,
+    remote.rs                    the remote role (§4.4): the fixed face,
                                  the handshake remote side, the child
-                                 boot and the err-lane phase (`gate`),
-                                 the session loop
+                                 boot and the err-lane phase (its poll
+                                 wait), the session loop
     master.rs                    the master role (§4.3): the parse, the
                                  artifact read, the helper-line
                                  generation, the proxy spawn, the
@@ -1459,7 +1459,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   `codegen-units = 1`, `strip = true`, and — declared deliberately,
   never default-inherited — `panic = "unwind"` (the §4.7 choice: a
   catch-with-abort build would bypass the single status point).
-* **Dependencies:** `libc` ("0.2"; the committed lockfile pins the repo
+* **Dependencies:** `libc` ("0.2"; the committed lockfile fixes the repo
   builds to one exact version, 0.2.174 — the build-time supply-chain
   surface is the lockfile itself), and nothing else. The distro RPM
   build (offline by construction) re-resolves the range against the
@@ -1473,13 +1473,13 @@ unsafe blocks                  all in src/procx.rs (containment)
 
 ### 5.5 Verification
 
-* **The pinned local remote suite** — drives the remote role over pipe
+* **The fixed local remote suite** — drives the remote role over pipe
   pairs (the channel stand-in), zero Qubes: cases `t1` (both lanes,
   both close frames, code identity), `t2` (the out-of-set proof: an
   inbound frame whose code is outside the remote's expected set fails
   the read, is never delivered, and settles the defensive **124** —
   the legacy stream-1 discard is retired, wire spec §3.5.2), `t3`
-  (the incident: a grand-child pins the output pipes, yet
+  (the incident: a grand-child holds the output pipes open, yet
   the session ends `< 2 s` with the child's status — abandon-don't-
   drain), `t4` (the fatal-wake keystroke: written under the per-sink
   demotion or dropped, never fatal), `t5` (keyboard round-trip), `t6`
@@ -1503,8 +1503,8 @@ unsafe blocks                  all in src/procx.rs (containment)
   back on the reported lane), `tsig`
   (the status convention: a signal death reports **137**, never the raw
   value), `p10` (channel-loss with a live child: bounded, no spin),
-  `psn` (the display pins: mid-session `/proc/<pid>/cmdline` is exactly
-  `qrsh -s -d` and `comm` is `qrsh` — the pinned runtime identity).
+  `psn` (the display checks: mid-session `/proc/<pid>/cmdline` is exactly
+  `qrsh -s -d` and `comm` is `qrsh` — the fixed runtime identity).
 * **The master-side end-to-end** — the master through a fake
   `qrexec-client-vm`: the fake consumes the helper as a logical line
   (quote-state completeness re-checked at every physical-line boundary)
@@ -1524,7 +1524,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   process exit 0).
 * **The bootstrap sandbox (L1–L3)** — local end-to-end over the fake
   proxy, with the master's self-artifact as corpus by default (or `--exe`
-  pinning a fixed corpus):
+  selecting a fixed corpus):
   * **L1** — a full session: the master's rc is the child's; the
     `StdoutData` frames carry the expected bytes; the clean report
     arrived; **post-session**, the snapshot diff under
@@ -1558,7 +1558,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   skips, never fails) — the full master → proxy → remote → child chain
   against a real, disposable or expendable domain, rows T8–T17: the
   incident, the channel/EOF ends, the status propagation (42/137/0),
-  the display pins, the bootstrap latency `< 2 s` at release artifact
+  the display checks, the bootstrap latency `< 2 s` at release artifact
   size, the no-trace audit run from inside the VM — plus T15, the
   strace no-`clone`/`vfork` threadless proof.
 
@@ -1568,8 +1568,8 @@ unsafe blocks                  all in src/procx.rs (containment)
   and recorded in the build log.
 * **Pattern check:** the forbidden list is zero and the required counts
   hold (§5.3); `unsafe` containment verified (§5.2).
-* **Probe lane:** the pinned remote suite green — all `t1`..`t9b`,
-  `tsig`, `p10`, `psn` (the display pins), the master end-to-end green
+* **Probe lane:** the fixed remote suite green — all `t1`..`t9b`,
+  `tsig`, `p10`, `psn` (the display checks), the master end-to-end green
   (including the child-stdin-close report's master side — the local
   stdin closed and framing stopped on the report — and the
   reader-death case: the P15 demotion plus the sink close report

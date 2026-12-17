@@ -598,10 +598,11 @@ stage where possible:
      parser/sender; the dispatch is a `match` over `SessionFrame`.
    - Replace `send_frame` with the incremental sender; keep the local
      sinks on `write_all`.
-   - Gate the source poll on the outbound slot being empty (the
-     master's stdin; the remote's child stdout/stderr) and cap source
-     reads at `MAX_MUX_READ` (§4.2); make the inbound parser's expected
-     set stateful so it drops a lane's codes on close (lane
+   - Hold the source poll out of the list while the outbound slot is
+     filled (the master's stdin; the remote's child stdout/stderr) and
+     cap source reads at `MAX_MUX_READ` (§4.2); make the inbound
+     parser's expected set stateful so it drops a lane's codes on
+     close (lane
      monotonicity, §4.3) and fails a post-close frame as a protocol
      error.
    - Keep the branch order (D3), the per-sink demotion (P9/P10/P15),

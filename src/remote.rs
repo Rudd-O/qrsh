@@ -44,7 +44,7 @@ use crate::procx::{self, WaitStatus};
 use crate::protocol::{End, Outcome, Protocol};
 use crate::sigpipe;
 
-/// The `-s` probe CLI face is a pinned contract (section 4.4.1):
+/// The `-s` probe CLI face is a fixed contract (section 4.4.1):
 /// `qrsh -s [-d]` — **no trailing tokens at all**: under
 /// the session command rides the channel (the wire spec §3.3 handshake),
 /// never the argv.  Anything else is a usage error: one line to
@@ -81,7 +81,7 @@ pub fn parse_args(args: &[OsString]) -> Result<bool, &'static str> {
 /// ```
 ///
 /// Implements the remote side of qrsh.
-/// Parse the pinned `-s [-d]` face, take the command
+/// Parse the fixed `-s [-d]` face, take the command
 /// off the channel in the wire spec §3.3 handshake (the "refuse" classes live
 /// there), boot the child (section 4.4.3), send the one clean
 /// confirmation, then run the single loop (section 4.4.6).
@@ -99,9 +99,9 @@ pub fn remote_main(args: &[OsString]) -> Outcome {
 // --- the typestate chain (section 4.4, one state per phase) -----------
 
 /// State 0 (initial): the role's own argv — nothing parsed yet, no
-/// identity pinned.
+/// identity set.
 struct Start<'a> {
-    /// The pinned probe face `qrsh -s [-d]` — **no trailing tokens
+    /// The fixed probe face `qrsh -s [-d]` — **no trailing tokens
     /// at all** (section 4.4.1) — minus the program name.
     args: &'a [OsString],
 }
@@ -110,9 +110,9 @@ impl<'a> Protocol for Start<'a> {
     type Next = Parsed;
 
     fn step(self) -> Result<Parsed, Outcome> {
-        // the runtime identity: comm reads `qrsh` (section 4.2 pin;
+        // the runtime identity: comm reads `qrsh` (section 4.2;
         // the kernel `comm` budget is not involved —
-        // the name fits; argv can carry anything, but the pinned
+        // the name fits; argv can carry anything, but the fixed
         // display is the name, not argv)
         procx::prctl_set_name("qrsh");
         log::set_debug(false);
@@ -143,7 +143,7 @@ impl<'a> Protocol for Start<'a> {
 struct Parsed {
     /// `-d` — this run's debug switch.
     debug: bool,
-    /// The pinned argv's display form — the one member the start
+    /// The fixed display form of the argv — the one member the start
     /// line quotes.
     argv: String,
 }
@@ -155,7 +155,7 @@ impl Protocol for Parsed {
         log::remote_debug("step Parsed enter");
         // the remote's first line, the moment its logger opens — before
         // the command handshake, unconditional (section 4.8: the default-path
-        // line set is pinned; the placement precedes the command decode,
+        // line set is fixed; the placement precedes the command decode,
         // so a refusal of the handshake still shows it in the journal)
         log::remote_info(&format!("Started with arguments: {}", self.argv));
 
@@ -269,7 +269,7 @@ impl Protocol for Spawn {
         // separately: exit 0 on the exec rows — the frame carries
         // the code; every pre-fork boot failure — pipe, wiring,
         // fork — and the err-lane phase's corrupt-lane row exit 1).  The
-        // pinned order: the frame leaves before the `Started` line
+        // fixed order: the frame leaves before the `Started` line
         // `finish` writes next.
         match boot_child(&self.cmd, chld_rd) {
             Boot::Spawned {
@@ -355,7 +355,7 @@ impl Protocol for Session {
 }
 
 impl Session {
-    /// The session run: the pinned-order start line (the clean
+    /// The session run: the fixed-order start line (the clean
     /// confirmation already left in the spawn step, section
     /// 4.4.5), then the single loop (section 4.4.6).  Wake order =
     /// drain order: on the wake that ends the session the child's

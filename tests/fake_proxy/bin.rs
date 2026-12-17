@@ -178,7 +178,8 @@ fn main() {
 /// beyond stdio goes CLOEXEC first: the child receives only 0/1/2,
 /// and the whole no-trace/session-tree behavior the suites assert
 /// on holds only if the exec leaks no inherited ends (a leaked
-/// master-output pipe would pin the driver's drainers, for example).
+/// master-output pipe would hold the driver's drainers open, for
+/// example).
 fn cloexec_beyond_stdio() {
     for fd in 3..=4096 {
         let fl = unsafe { libc::fcntl(fd, libc::F_GETFD) };

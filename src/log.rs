@@ -10,7 +10,7 @@
 //! which is what the section 4.10.2/section 5.5 journal filter keys on
 //! by `SYSLOG_IDENTIFIER`.
 //!
-//! Emission (section 4.8, *normative* — the pinned line set
+//! Emission (section 4.8, *normative* — the fixed line set
 //! on both ends):
 //!   * every role opens the socket lazily and logs the unconditional
 //!     classes without the flag: both roles' `info` and
@@ -110,7 +110,7 @@ fn emit(ident: &str, prio: u32, msg: &str) {
     let _ = crate::procx::write_all(fd, line.as_bytes());
 }
 
-fn emit_gated(ident: &str, prio: u32, msg: &str) {
+fn emit_debug(ident: &str, prio: u32, msg: &str) {
     if debug() {
         emit(ident, prio, msg);
     }
@@ -123,7 +123,7 @@ pub fn master_info(msg: &str) {
 }
 
 pub fn master_debug(msg: &str) {
-    emit_gated(IDENT_MASTER, P_DEBUG, msg);
+    emit_debug(IDENT_MASTER, P_DEBUG, msg);
 }
 
 pub fn master_error(msg: &str) {
@@ -137,7 +137,7 @@ pub fn remote_info(msg: &str) {
 }
 
 pub fn remote_debug(msg: &str) {
-    emit_gated(IDENT_REMOTE, P_DEBUG, msg);
+    emit_debug(IDENT_REMOTE, P_DEBUG, msg);
 }
 
 pub fn remote_error(msg: &str) {

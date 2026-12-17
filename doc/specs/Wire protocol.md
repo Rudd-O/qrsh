@@ -112,8 +112,8 @@ Step by step:
    no environment override of any kind); `head -c N` stage the
    artifact off the stream; `chmod 700` (normative before the exec);
    verify the staged byte count against the published `N` — a failure
-   writes the unframed 125 fault residue and exits 125 (§3.2.3); pin
-   the inode with `exec 3<`; remove the file and the directory,
+   writes the unframed 125 fault residue and exits 125 (§3.2.3); hold
+   the inode open with `exec 3<`; remove the file and the directory,
    **preceding the session exec, full stop**; and `exec -a qrsh
    /proc/self/fd/3 -s [-d]` — the remote role begins, fileless:
    `/proc/<pid>/exe` reads the unlinked inode and no path can reach
@@ -301,7 +301,7 @@ above is display only.) The script's steps:
    `chmod` is normative before the exec.
 4. **verify** — the staged file's byte count (`wc -c`) is checked
    against the published `N`, *before any exec* (§3.6).
-5. **pin the inode** — `exec 3< "$d/b"`: the artifact open on fd 3,
+5. **hold the inode open** — `exec 3< "$d/b"`: the artifact open on fd 3,
    surviving the unlink.
 6. **remove** — `rm -f "$d/b"; rmdir "$d"`: the path is gone, and the
    removal **precedes the session exec, full stop**. A surviving path
@@ -325,7 +325,7 @@ the master does not know (and does not need) the remote UID, and no
   `<N>` (the published length, riding in its two places) and the `-d`
   flag (the trailing ` sh -d` versus ` sh`). The script body is a
   constant; any other drift is a test failure (the machine guard is an
-  in-binary runtime assertion; the test lane pins the line byte-exactly,
+  in-binary runtime assertion; the test lane checks the line byte-exactly,
   L3 of §5.5). The machine guard asserts the shape: no inner `'`, no
   newline, exactly one quoted region, the trailing ` sh`/` sh -d`, total
   length ≤ 4 KiB.
@@ -336,8 +336,8 @@ the master does not know (and does not need) the remote UID, and no
   steered by environment is an attack face with zero benefit.
 * **Removal precedes execution (§3.2.1 step 6).** `rm`/`rmdir` failure
   here is a *failure* — workspace-class report 125, exit. The
-  length check pins the file's presence (its count was just read off
-  it), and `exec 3<` pins the inode down before it is executed.
+  length check confirms the file's presence (its count was just read off
+  it), and `exec 3<` holds the inode open before it is executed.
 
 #### 3.2.3 The script's fault protocol (normative)
 
