@@ -804,26 +804,6 @@ impl Protocol for AwaitSpawn {
     }
 }
 
-/// A local sink's pending bytes (section 4.3.7): child-output frames
-/// the sink has not taken yet.  The sinks are `O_NONBLOCK` for the
-/// session's duration (the `NonblockGuard` at the session's entry),
-/// so a full sink pipe cannot block the loop — the bytes wait here
-/// and leave on the sink's POLLOUT wake (the flush branch).  `close`
-/// carries the remote's `*Closed` frame (P16): the close is deferred
-/// until the pending bytes are out, so the caller's pipeline sees
-/// every relayed byte before the EOF.  `buf` is bounded (about two
-/// frames — see the session loop's read-side hold comment); it is
-/// dropped by the flush's `EPIPE` demotion (P15).
-struct SinkPending {
-    /// The relayed bytes, `off..` still owed to the sink.
-    buf: Vec<u8>,
-    /// The flush offset into `buf`.
-    off: usize,
-    /// The deferred `*Closed` frame (P16): close the sink when `off`
-    /// reaches `buf.len()`.
-    close: bool,
-}
-
 /// State 6 (terminal): the spawn was confirmed clean — the session
 /// (section 4.3.7); every master terminal status settles here,
 /// through the single status point (section 4.7).
@@ -916,8 +896,8 @@ impl Session {
         // the local sinks' pending bytes (section 4.3.7) — the
         // stream-0 lane rides the local stdout, the stream-1 lane
         // the saved stderr
-        let mut out_pending: Option<SinkPending> = None;
-        let mut err_pending: Option<SinkPending> = None;
+        let mut out_pending: Option<frame::SinkPending> = None;
+        let mut err_pending: Option<frame::SinkPending> = None;
         // the sink close reports (wire spec section 3.5.2, codes
         // 27/28, master to remote): owed by the P15 demotions — the
         // dead sink's death leaves to the remote, which closes the
@@ -1060,21 +1040,22 @@ impl Session {
             // report, continue — never fatal)
             if list[1].is_some_and(|e| e.ready) {
                 if let Some(p) = out_pending.take() {
-                    match procx::write_some(1, &p.buf[p.off..]) {
-                        Ok(n) => {
-                            let off = p.off + n;
-                            if off == p.buf.len() {
-                                if p.close {
-                                    procx::close(1);
-                                    stdout_live = false;
-                                    log::master_debug("remote closed stream 0");
-                                }
-                            } else {
-                                out_pending = Some(SinkPending {
-                                    buf: p.buf,
-                                    off,
-                                    close: p.close,
-                                });
+                    let close = p.close;
+                    match p.flush(1) {
+                        Ok(Some(p)) => {
+                            // a short write: the pipe stopped
+                            // accepting — re-park the remainder for
+                            // the next POLLOUT wake
+                            out_pending = Some(p);
+                        }
+                        Ok(None) => {
+                            // the remainder is out; the deferred
+                            // close (P16) leaves only after the
+                            // bytes
+                            if close {
+                                procx::close(1);
+                                stdout_live = false;
+                                log::master_debug("remote closed stream 0");
                             }
                         }
                         Err(_) => {
@@ -1099,21 +1080,22 @@ impl Session {
             // standard error coming from the remote to write to stderr.
             if list[2].is_some_and(|e| e.ready) {
                 if let Some(p) = err_pending.take() {
-                    match procx::write_some(self.saved_stderr, &p.buf[p.off..]) {
-                        Ok(n) => {
-                            let off = p.off + n;
-                            if off == p.buf.len() {
-                                if p.close {
-                                    procx::close(self.saved_stderr);
-                                    stderr_live = false;
-                                    log::master_debug("remote closed stream 1");
-                                }
-                            } else {
-                                err_pending = Some(SinkPending {
-                                    buf: p.buf,
-                                    off,
-                                    close: p.close,
-                                });
+                    let close = p.close;
+                    match p.flush(self.saved_stderr) {
+                        Ok(Some(p)) => {
+                            // a short write: the pipe stopped
+                            // accepting — re-park the remainder for
+                            // the next POLLOUT wake
+                            err_pending = Some(p);
+                        }
+                        Ok(None) => {
+                            // the remainder is out; the deferred
+                            // close (P16) leaves only after the
+                            // bytes
+                            if close {
+                                procx::close(self.saved_stderr);
+                                stderr_live = false;
+                                log::master_debug("remote closed stream 1");
                             }
                         }
                         Err(_) => {
@@ -1169,9 +1151,9 @@ impl Session {
                             // lose every later frame)
                             if stdout_live {
                                 if let Some(p) = out_pending.as_mut() {
-                                    p.buf.extend_from_slice(&payload);
+                                    p.append(&payload);
                                 } else {
-                                    out_pending = Some(SinkPending {
+                                    out_pending = Some(frame::SinkPending {
                                         buf: payload,
                                         off: 0,
                                         close: false,
@@ -1200,9 +1182,9 @@ impl Session {
                         frame::SessionFrame::StderrData(payload) => {
                             if stderr_live {
                                 if let Some(p) = err_pending.as_mut() {
-                                    p.buf.extend_from_slice(&payload);
+                                    p.append(&payload);
                                 } else {
-                                    err_pending = Some(SinkPending {
+                                    err_pending = Some(frame::SinkPending {
                                         buf: payload,
                                         off: 0,
                                         close: false,

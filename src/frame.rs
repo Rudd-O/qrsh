@@ -1102,6 +1102,63 @@ impl SourceReader {
     source_lane_read!(read_stderr, StderrData, StderrClosed);
 }
 
+// --- the sinks' pending buffers (main spec sections 4.3.7 / 4.4.6) ----------
+
+/// A sink's pending bytes: the framed bytes the sink has not taken
+/// yet.  One type serves every sink of both roles — the master's two
+/// local sinks (the local stdout, the saved stderr) and the remote's
+/// child-stdin sink.  The sinks are `O_NONBLOCK` (the master: the
+/// `NonblockGuard` at the session's entry; the remote: from spawn),
+/// so a full sink pipe cannot block the loop — the bytes wait here
+/// and leave on the sink's POLLOUT wake (the flush branch).  `close`
+/// carries the peer's close frame (the master: `*Closed`, P16; the
+/// remote: `StdinClosed`, P7): the close is deferred until the
+/// pending bytes are out, so the reader sees every framed byte
+/// before the EOF.  `buf` is bounded, about two frames: the master's
+/// channel is out of the read side while the buffer is non-empty
+/// (the read-side hold — the remaining tail waits in the pipe, its
+/// own contents bound it); the remote's channel entry asks for HUP
+/// only (at most one frame more can arrive — the peer's 0-or-1
+/// sender plus the channel pipe's own buffer).  The loop never
+/// touches `buf` or `off` directly: framing appends through
+/// `append`, flushing through `flush`; the demotion and the drop
+/// policy are the loops' own (the master's P15; the remote's P9 and
+/// its channel-EOF settle).
+pub(crate) struct SinkPending {
+    /// The framed bytes, `off..` still owed to the sink.
+    pub(crate) buf: Vec<u8>,
+    /// The flush offset into `buf`.
+    pub(crate) off: usize,
+    /// The deferred close frame: close the sink when `off` reaches
+    /// `buf.len()`.
+    pub(crate) close: bool,
+}
+
+impl SinkPending {
+    /// Append a data frame's payload behind the flush offset — the
+    /// sink takes the remainder first, then the appendage, on the
+    /// same lane.
+    pub(crate) fn append(&mut self, payload: &[u8]) {
+        self.buf.extend_from_slice(payload);
+    }
+
+    /// Write the remainder to the sink in one `write_some` (the sink
+    /// is `O_NONBLOCK`: a full pipe returns a short count, never
+    /// blocks the loop).  `Ok(None)` — the remainder is out;
+    /// `Ok(Some(self))` — a short write re-parks the remainder for
+    /// the next POLLOUT wake; `Err(errno)` — the write failed (the
+    /// demotion is the caller's).
+    pub(crate) fn flush(mut self, fd: RawFd) -> Result<Option<SinkPending>, i32> {
+        let n = procx::write_some(fd, &self.buf[self.off..])?;
+        self.off += n;
+        if self.off < self.buf.len() {
+            Ok(Some(self))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

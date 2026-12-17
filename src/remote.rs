@@ -316,53 +316,6 @@ impl Protocol for Spawn {
     }
 }
 
-/// The keyboard sink's pending bytes (section 4.4.6): framed
-/// keystrokes the child's stdin has not taken yet.  The sink is
-/// `O_NONBLOCK` from spawn, so a full child-stdin pipe cannot block
-/// the loop — the bytes wait here and leave on the `child_stdin_w`
-/// POLLOUT wake (the flush branch).  `close` carries the peer's
-/// `StdinClosed` (P7): the close is deferred until the pending bytes
-/// are out, so the child sees every framed byte before the EOF.
-/// `buf` is bounded (about two frames — see the session loop's list-build
-/// comment); it is dropped on the child's death (the sink is dead —
-/// P9) and by the channel-EOF settle (the frame discards, wire spec
-/// section 3.5.4).  The loop never touches `buf` or `off` directly —
-/// framing appends through `append`, flushing through `flush`.
-struct KbdPending {
-    /// The framed bytes, `off..` still owed to the sink.
-    buf: Vec<u8>,
-    /// The flush offset into `buf`.
-    off: usize,
-    /// The deferred `StdinClosed` (P7): close the sink when `off`
-    /// reaches `buf.len()`.
-    close: bool,
-}
-
-impl KbdPending {
-    /// Append a `StdinData` payload (P13) behind the flush offset —
-    /// the child's stdin takes the remainder first, then the
-    /// appendage, on the same lane.
-    fn append(&mut self, payload: &[u8]) {
-        self.buf.extend_from_slice(payload);
-    }
-
-    /// Write the remainder to the sink in one `write_some` (the
-    /// sink is `O_NONBLOCK`: a full pipe returns a short count,
-    /// never blocks the loop).  `Ok(None)` — the remainder is out;
-    /// `Ok(Some(self))` — a short write re-parks the remainder for
-    /// the next POLLOUT wake; `Err(errno)` — the write failed (the
-    /// P9 demotion is the caller's).
-    fn flush(mut self, fd: RawFd) -> Result<Option<KbdPending>, i32> {
-        let n = procx::write_some(fd, &self.buf[self.off..])?;
-        self.off += n;
-        if self.off < self.buf.len() {
-            Ok(Some(self))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
 /// State 4 (terminal): the child is booted and the clean spawn
 /// report sent — the session (section 4.4.6); every remote terminal
 /// status settles here, at the single status point.
@@ -438,18 +391,12 @@ impl Session {
         // the keyboard sink's pending bytes (section 4.4.6): the
         // child's stdin write end is `O_NONBLOCK` from spawn, so a
         // full child-stdin pipe cannot block the loop — the bytes
-        // wait here and leave on the `child_stdin_w` POLLOUT wake.  `close`
-        // carries the peer's `StdinClosed` (P7): the close is
-        // deferred until the pending bytes are out, so the child
-        // sees every framed byte before the EOF.  Bounded: while
-        // `buf` is non-empty the channel entry asks for `POLLHUP`
-        // only (the list build) — at most one frame more can
-        // arrive (the peer's 0-or-1 sender plus the channel pipe's
-        // own buffer), so the buffer holds about two frames at most.
+        // wait here and leave on the `child_stdin_w` POLLOUT wake.
         // Dropped on the child's death (a dead stdin is a dead sink
-        // — P9) and by the channel-EOF settle (the frame discards,
-        // wire spec section 3.5.4).
-        let mut receiver: Option<KbdPending> = None;
+        // — P9; a deferred close is honored with the drop) and by
+        // the channel-EOF settle (the bytes drop, wire spec section
+        // 3.5.4).
+        let mut receiver: Option<frame::SinkPending> = None;
         // the child-stdin-close report is owed (wire spec section
         // 3.5.2, code 26 remote to master): set by the HUP watch on
         // the child's stdin and by the P9 demotion, consumed at the
@@ -853,7 +800,7 @@ impl Session {
                             if let Some(p) = receiver.as_mut() {
                                 p.append(&payload);
                             } else {
-                                receiver = Some(KbdPending {
+                                receiver = Some(frame::SinkPending {
                                     buf: payload,
                                     off: 0,
                                     close: false,
