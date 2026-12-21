@@ -283,8 +283,9 @@ pub fn run_master(
 
 /// One read-to-end over a pipe off the case thread (the master-side
 /// drainers keep the session's own output flowing while the chain is
-/// judged).
-fn drain_into<P: Read + Send + 'static>(pipe: P) -> thread::JoinHandle<Vec<u8>> {
+/// judged).  Pub for the matrix's m7 drive, which drains the sink the
+/// case does not kill.
+pub fn drain_into<P: Read + Send + 'static>(pipe: P) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut v = Vec::new();
         let mut pipe = pipe;
@@ -317,8 +318,10 @@ pub fn harvest(m: &mut Master, deadline: Duration) -> Result<(i32, Vec<u8>, Vec<
 }
 
 /// Poll-reap a child within the deadline (true on natural exit,
-/// false after a SIGKILL at the deadline).
-fn wait_exited(child: &mut Child, deadline: Duration) -> bool {
+/// false after a SIGKILL at the deadline).  Pub for the matrix's m7
+/// drive, which waits on the master itself (the sinks are taken out
+/// of the `Child` handle first).
+pub fn wait_exited(child: &mut Child, deadline: Duration) -> bool {
     let end = Instant::now() + deadline;
     loop {
         if child

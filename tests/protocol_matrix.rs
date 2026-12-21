@@ -2,7 +2,11 @@
 //! (Extended test plan §4).  Phase 1 ships the harness extensions
 //! (§3.1–§3.3), the curated cells (r1 exec position, r2 session lane,
 //! m3 readiness, m4 exec reply, m5 spawn report), and the all-256
-//! code sweep (§4.4).
+//! code sweep (§4.4).  Phase 2 ships the sequence cases (§4.6 — r3
+//! lane monotonicity in both child-lifetime arms, m6 demux), the
+//! sink-death cells (m7, main P15, over the §3.3 spawn variant), the
+//! err-lane byte-2 cell (§4.2, main §4.4.4), and the length-boundary
+//! sweep (§4.5).
 //!
 //! The plan (§4.1) restates no expectation: each cell's resolution is
 //! the canonical document's, so every test is named for its
@@ -29,6 +33,15 @@ use common::{
     drive_remote, enc, scavenge_cmdline, split_confirmation, s, Action, CASE_TIMEOUT, DriveOpts,
     DriveRes,
 };
+
+/// The session frame cap (the crate's `MAX_MUX_READ`, wire spec
+/// §3.5): the max data-frame payload — the length sweep's boundary.
+const SESSION_CAP: u32 = 64 * 1024 - 4;
+/// The exec block cap (`MAX_CMD_BLOCK`, wire spec §3.3): 4 MiB.
+const MAX_CMD_BLOCK: u32 = 4 * 1024 * 1024;
+/// The spawn-fault payload cap (`MAX_SPAWN_FAULT`, wire spec §3.4):
+/// 1 KiB, with a 2-byte floor (the u16 code head).
+const MAX_SPAWN_FAULT: u32 = 1024;
 
 // ------------------------------------------------------------------
 // the golden runner (Extended test plan §3.3)
@@ -327,6 +340,155 @@ fn r2_session_outofset_200_protocol_error_124() {
 }
 
 // ------------------------------------------------------------------
+// r3 — the sequence cases (Extended test plan §4.6; lane monotonicity
+// in both child-lifetime arms)
+// ------------------------------------------------------------------
+
+/// An r3 alive-arm drive: a `sleep 30` child (alive at the settlement —
+/// the 124 arm) and a multi-frame script on the lane.  The orphaned
+/// child is scavenged by its env mark (main P8: the remote never kills
+/// its child).
+fn r3_drive(actions: Vec<Action>, case: &str) -> DriveRes {
+    let cmd = enc(&["sleep", "30"]);
+    let mark = format!("BSH_MATRIX_MARK={case}");
+    let r = drive_remote(DriveOpts {
+        block_len: cmd.len() as u32,
+        block: Some(cmd.clone()),
+        exec_raw: None,
+        exec_eof: false,
+        actions,
+        deadline: CASE_TIMEOUT,
+        argv: None,
+        env: Some(vec![("BSH_MATRIX_MARK".to_string(), case.to_string())]),
+        stderr_pipe: true,
+        on_spawn: None,
+    })
+    .expect("r3: the session regressed to a hang");
+    scavenge_cmdline(&cmd, mark.as_bytes(), libc::SIGKILL);
+    r
+}
+
+// Spec: wire §3.5.2 lane monotonicity / main P8 — a close is final: a
+// data frame on the stdin lane after its close (code 26) fails the
+// read as a protocol error (the dropped lane does not come back),
+// settling 124 with the child alive.  The sequence, not a single
+// frame, is the defense (§4.6).
+#[test]
+fn r3_seq_close_then_data_124() {
+    let case = "r3_seq_close_then_data_124";
+    let r = r3_drive(
+        vec![
+            Action::Io(0, b"x".to_vec()),
+            Action::Close(0),
+            Action::Io(0, b"y".to_vec()),
+        ],
+        case,
+    );
+    assert_eq!(r.rc, 124, "the dropped lane must not come back");
+    check_golden(case, &observe_remote(&r));
+}
+
+// Spec: wire §3.5.2 / main P8 — a repeated close on the dropped lane
+// is a protocol error (the lane is gone after the first close): 124
+// with the child alive.
+#[test]
+fn r3_seq_close_repeat_124() {
+    let case = "r3_seq_close_repeat_124";
+    let r = r3_drive(vec![Action::Close(0), Action::Close(0)], case);
+    assert_eq!(r.rc, 124, "the repeated close fails the dropped lane");
+    check_golden(case, &observe_remote(&r));
+}
+
+// Spec: main P8 (the two-arm settlement) / wire §3.5.2 — a lane
+// protocol error read after the child's death is remembered settles
+// the remembered status (7), not the defensive 124.  The dead arm
+// needs the error read between the death and the settle, and the
+// settle is microseconds after a quiet child's death — so the window
+// is held open by the keyboard receiver: two StdinData frames past the
+// child's 64 KiB stdin pipe capacity park the remainder (the flush
+// short-write re-parks), and with the receiver held the channel entry
+// is HUP-only — the malformed frame waits unread in the pipe.  The
+// grand-child holds the child's stdin read end past the death (it
+// closes its own outputs, so the lanes still EOF at the death): the
+// stdin pipe never breaks, no P9 flush demotion races the death
+// notification, and the death branch's receiver take (P9) feeds the
+// malformed frame to the next spin's channel branch — ahead of the
+// settle check.  The stdout close (27) rides the death wake; the error
+// return cuts the drain before the stderr close (28) — the truncated
+// close set is the cell's lane record.
+#[test]
+fn r3_seq_dead_arm_remembered_status_7() {
+    let case = "r3_seq_dead_arm_remembered_status_7";
+    // the grand-child: holds the stdin read end 1 s, closes its outputs
+    let script = "sleep 1 1>&- 2>&- & sleep 0.3; exit 7";
+    let cmd = enc(&["sh", "-c", script]);
+    let mark = format!("BSH_MATRIX_MARK={case}");
+    let r = drive_remote(DriveOpts {
+        block_len: cmd.len() as u32,
+        block: Some(cmd.clone()),
+        exec_raw: None,
+        exec_eof: false,
+        actions: vec![
+            Action::Io(0, vec![b'A'; SESSION_CAP as usize]),
+            Action::Io(0, vec![b'A'; SESSION_CAP as usize]),
+            Action::Raw(vec![200, 0, 0, 0]),
+        ],
+        deadline: CASE_TIMEOUT,
+        argv: None,
+        env: Some(vec![("BSH_MATRIX_MARK".to_string(), case.to_string())]),
+        stderr_pipe: true,
+        on_spawn: None,
+    })
+    .expect("r3 dead arm: the session regressed to a hang");
+    // the sh block (dies naturally) and the stdin-holding grand-child
+    // (bounded 1 s orphan; its cmdline differs, so it needs its own
+    // sweep under the same env mark)
+    scavenge_cmdline(&cmd, mark.as_bytes(), libc::SIGKILL);
+    scavenge_cmdline(&enc(&["sleep", "1"]), mark.as_bytes(), libc::SIGKILL);
+    assert_eq!(r.rc, 7, "the dead arm settles the remembered status");
+    check_golden(case, &observe_remote(&r));
+}
+
+// ------------------------------------------------------------------
+// r4 — the err lane's classified-byte rows (main §4.4.4)
+// ------------------------------------------------------------------
+
+// Spec: main §4.4.4 — the err lane's classified-byte rows: byte 2 (any
+// errno outside {ENOENT, EACCES, ENOEXEC}) classifies as "cannot
+// execute: exec failed" — the SpawnFault report carries 125 and the
+// remote process exits 0 (the report class's process exit).  The drive
+// is self-contained: a path through the artifact itself (`<binary>/x`)
+// fails execve with ENOTDIR — a byte-2 errno with no size or
+// environment dependence.  (The byte-1 class — ENOENT — is t7's; the
+// corrupt-byte class is unreachable in the baseline, plan §4.2.)
+#[test]
+fn r4_errlane_byte2_class_report125_exit0() {
+    let case = "r4_errlane_byte2_class_report125_exit0";
+    let path = format!("{}/x", common::binary());
+    let block = enc(&[path.as_str()]);
+    let r = drive_remote(DriveOpts {
+        block_len: block.len() as u32,
+        block: Some(block),
+        exec_raw: None,
+        exec_eof: false,
+        actions: vec![],
+        deadline: CASE_TIMEOUT,
+        argv: None,
+        env: None,
+        stderr_pipe: true,
+        on_spawn: None,
+    })
+    .expect("r4: the boot regressed to a hang");
+    assert_eq!(
+        r.exec_reply,
+        Some(20),
+        "the exec is accepted; the report follows the fork"
+    );
+    assert_eq!(r.rc, 0, "the report class exits the remote process 0");
+    check_golden(case, &observe_remote(&r));
+}
+
+// ------------------------------------------------------------------
 // the master-side harness (Extended test plan §3.2 — scripted peer)
 // ------------------------------------------------------------------
 
@@ -525,6 +687,182 @@ fn m5_report_spawnfault_over_cap_no_confirmation_125() {
     let script = [17, 0, 0, 0, 20, 0, 0, 0, 22, 0x01, 0x00, 0x00];
     let (rc, out, err, capture) = drive_master_scripted(case, &script, true, 0, M_CMD);
     assert_eq!(rc, 125, "the length-check refusal settles the no-report class");
+    check_golden(case, &observe_master(rc, &out, &err, &capture));
+}
+
+// ------------------------------------------------------------------
+// m6 — the session demux (main §4.3.7; wire §3.5.2/§3.5.4)
+// ------------------------------------------------------------------
+
+// Spec: main §4.3.7 / wire §3.5.4 — EOF mid-frame at the demux: the
+// torn frame is discarded with the channel, and the session settles on
+// the proxy's status (the P18 closeout — the peer exits 7 after the
+// quiet window, and the master's blocking reap reads it).  The
+// script's last frame declares 10 payload bytes and delivers 2; the
+// peer's exit is the EOF.
+#[test]
+fn m6_demux_eof_midframe_settles_peer_status_7() {
+    let case = "m6_demux_eof_midframe_settles_peer_status_7";
+    let mut script = vec![17, 0, 0, 0, 20, 0, 0, 0, 21, 0, 0, 0];
+    script.extend_from_slice(&[24, 0, 0, 10, b'a', b'b']);
+    let (rc, out, err, capture) = drive_master_scripted(case, &script, false, 7, M_CMD);
+    assert_eq!(rc, 7, "the channel EOF settles on the peer's status");
+    assert!(out.is_empty(), "the torn frame relays nothing");
+    check_golden(case, &observe_master(rc, &out, &err, &capture));
+}
+
+// Spec: wire §3.5.2 lane monotonicity at the master demux / main
+// §4.3.7 — a data frame on a lane whose close was already reported is
+// a protocol error: the script relays "ab", reports the stdout close
+// (27), then sends "cd" on the closed lane — the master faults at the
+// second data frame and settles on the peer's status (7).  The
+// relayed "ab" is the caller-visible stdout record.
+#[test]
+fn m6_seq_data_after_lane_close_settles_peer_status_7() {
+    let case = "m6_seq_data_after_lane_close_settles_peer_status_7";
+    let mut script = vec![17, 0, 0, 0, 20, 0, 0, 0, 21, 0, 0, 0];
+    script.extend_from_slice(&[24, 0, 0, 2, b'a', b'b']);
+    script.extend_from_slice(&[27, 0, 0, 0]);
+    script.extend_from_slice(&[24, 0, 0, 2, b'c', b'd']);
+    let (rc, out, err, capture) = drive_master_scripted(case, &script, false, 7, M_CMD);
+    assert_eq!(rc, 7, "the demux fault settles on the peer's status");
+    assert_eq!(&out, b"ab", "the first frame relayed before the fault");
+    check_golden(case, &observe_master(rc, &out, &err, &capture));
+}
+
+// ------------------------------------------------------------------
+// m7 — the sink-death reports (main P15; Extended test plan §3.3
+// spawn variant, §4.3)
+// ------------------------------------------------------------------
+
+/// The m7 drive: the master spawned against the scripted peer (exit
+/// lifecycle, declared 7) with one output sink's read end taken out of
+/// the `Child` handle and closed at once — the master's next write to
+/// that sink EPIPEs (P15 demotion), and the owed sink-death report
+/// (code 27 for the local stdout, 28 for the saved stderr) rides the
+/// channel into the peer's capture.  The drop races the master's boot
+/// (the proxy spawn and the handshake reads) and wins by orders of
+/// magnitude.
+fn m7_drive(case: &str, script: &[u8], kill_stdout: bool) -> (i32, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let lane = common::fake_lane();
+    let script_path = common::repo_root()
+        .join("target")
+        .join(format!("qrsh-matrix-{case}-script.bin"));
+    let capture_path = common::repo_root()
+        .join("target")
+        .join(format!("qrsh-matrix-{case}-capture.bin"));
+    let done_path = common::repo_root()
+        .join("target")
+        .join(format!("qrsh-matrix-{case}-done"));
+    std::fs::write(&script_path, script).expect("write the script file");
+    let _ = std::fs::remove_file(&capture_path);
+    let _ = std::fs::remove_file(&done_path);
+    let script_str = script_path.to_str().expect("script path").to_string();
+    let capture_str = capture_path.to_str().expect("capture path").to_string();
+    let done_str = done_path.to_str().expect("done path").to_string();
+    let extra: Vec<(&str, &str)> = vec![
+        ("BSH_FAKE_SCRIPT", &script_str),
+        ("BSH_FAKE_SCRIPT_CAPTURE", &capture_str),
+        ("BSH_FAKE_SCRIPT_EXIT", "7"),
+        ("BSH_FAKE_SCRIPT_HOLD", "0"),
+        ("BSH_FAKE_SCRIPT_DONE", &done_str),
+    ];
+    let mut m = common::start_master(
+        Some(&lane),
+        &[common::binary().to_string()],
+        &[],
+        "fakevm",
+        M_CMD,
+        &extra,
+        None,
+        false,
+    );
+    if kill_stdout {
+        drop(m.child.stdout.take().expect("stdout pipe"));
+    } else {
+        drop(m.child.stderr.take().expect("stderr pipe"));
+    }
+    // the surviving sink: drained so the session's output flows while
+    // the master is judged (the killed sink's read end is gone — the
+    // master's writes there EPIPE, P15)
+    let drain = if kill_stdout {
+        common::drain_into(m.child.stderr.take().expect("stderr pipe"))
+    } else {
+        common::drain_into(m.child.stdout.take().expect("stdout pipe"))
+    };
+    assert!(
+        common::wait_exited(&mut m.child, CASE_TIMEOUT),
+        "m7: the master did not return within the case timeout"
+    );
+    let status = m.child.wait().expect("reap master");
+    let rc = common::status_code(&status);
+    let drained = drain.join().ok().unwrap_or_default();
+    let (out, err) = if kill_stdout {
+        (Vec::new(), drained)
+    } else {
+        (drained, Vec::new())
+    };
+    // the peer captures the master's writes asynchronously; wait for
+    // its done marker (as the scripted-peer drive does) so the capture
+    // is complete before it is read
+    let done_deadline = Instant::now() + CASE_TIMEOUT;
+    while !done_path.exists() {
+        if Instant::now() >= done_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let capture = std::fs::read(&capture_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&script_path);
+    let _ = std::fs::remove_file(&capture_path);
+    let _ = std::fs::remove_file(&done_path);
+    (rc, out, err, capture)
+}
+
+// Spec: main P15 / wire §3.5.2 — the master's local stdout sink dies
+// (its flush EPIPEs): the demotion closes and drops it, owes the
+// sink-0-death report (code 27, master to remote), and continues — the
+// session settles on the peer's status (7) and the capture carries the
+// owed report.  The case closes the master's stdout read end at once;
+// the script's first StdoutData frame is the master's first write to
+// it.  The trailing frame matters: the owed report waits for the
+// consumption point on a later wake (one per wake, product design),
+// and an idle channel has no wakes left — the trailing frame is
+// consumed (the dead sink drops it) and wakes the loop, so the report
+// rides the channel while the peer still drains.
+#[test]
+fn m7_sink0_death_owed_report_27() {
+    let case = "m7_sink0_death_owed_report_27";
+    let mut script = vec![17, 0, 0, 0, 20, 0, 0, 0, 21, 0, 0, 0];
+    script.extend_from_slice(&[24, 0, 0, 2, b'a', b'b']);
+    script.extend_from_slice(&[24, 0, 0, 2, b'c', b'd']);
+    let (rc, out, err, capture) = m7_drive(case, &script, true);
+    assert_eq!(rc, 7, "the session settles on the peer's status");
+    assert!(out.is_empty(), "the dead sink relays nothing");
+    assert!(
+        capture.windows(4).any(|w| w == [27, 0, 0, 0]),
+        "the owed report 27 rides the channel"
+    );
+    check_golden(case, &observe_master(rc, &out, &err, &capture));
+}
+
+// Spec: main P15 / wire §3.5.2 — the saved-stderr sink dies: the same
+// demotion, the owed report is code 28.  The script's first StderrData
+// frame is the master's first write to the sink; the trailing frame
+// wakes the loop for the owed report (as in the sink-0 cell).
+#[test]
+fn m7_sink1_death_owed_report_28() {
+    let case = "m7_sink1_death_owed_report_28";
+    let mut script = vec![17, 0, 0, 0, 20, 0, 0, 0, 21, 0, 0, 0];
+    script.extend_from_slice(&[25, 0, 0, 2, b'x', b'y']);
+    script.extend_from_slice(&[25, 0, 0, 2, b'z', b'w']);
+    let (rc, out, err, capture) = m7_drive(case, &script, false);
+    assert_eq!(rc, 7, "the session settles on the peer's status");
+    assert!(err.is_empty(), "the dead sink relays nothing");
+    assert!(
+        capture.windows(4).any(|w| w == [28, 0, 0, 0]),
+        "the owed report 28 rides the channel"
+    );
     check_golden(case, &observe_master(rc, &out, &err, &capture));
 }
 
@@ -820,4 +1158,236 @@ fn sweep_master_demux_2() {
 fn sweep_master_demux_3() {
     let lane = common::fake_lane();
     run_sweep("master_demux", 192..=255, |code| sweep_master_demux_code(code, &lane));
+}
+
+// ------------------------------------------------------------------
+// the length-boundary sweep (Extended test plan §4.5)
+// ------------------------------------------------------------------
+//
+// The length space is 2^24 — not exhaustible; the boundaries are.
+// Per the plan: length 0 (where valid — a data frame with an empty
+// payload is whole at the length), 1, MAX_MUX_READ (64 KiB − 4),
+// MAX_MUX_READ + 1, 0xFFFFFF at the session data positions; the boot
+// caps — MAX_CMD_BLOCK (4 MiB) ± 1 at the exec position,
+// MAX_SPAWN_FAULT (1 KiB) ± 1 and the 2-byte floor at the report;
+// close codes with a nonzero length at every close position.  Class
+// goldens per §3.3: where the observable triple collapses (the remote
+// parser's accepted/over-cap split is journal-resolved), the spec
+// classes keep their own files.
+
+/// The demux length observation: the status and the sink byte counts
+/// (the relayed payload is `length` bytes of 'A' — the golden records
+/// the boundary resolution, not the payload), plus the capture.
+fn observe_demux_len(rc: i32, out: &[u8], err: &[u8], capture: &[u8]) -> String {
+    format!(
+        "status={rc}\nstdout_len={}\nstderr_len={}\ncapture_hex={}\n",
+        out.len(),
+        err.len(),
+        hex(capture),
+    )
+}
+
+/// One session data length at the remote parser: the frame declares
+/// `length` payload bytes (the payload rides for the accepted lengths;
+/// the over-cap lengths refuse at the header — the cap check precedes
+/// any payload byte).  An accepted frame settles P6 (124) on the
+/// trailing EOF; the over-cap frame settles the protocol error 124 —
+/// the split is journal-resolved, the settlement is not.
+fn len_remote_session_data(length: u32) -> (&'static str, String) {
+    let cmd = enc(&["sleep", "30"]);
+    let case = format!("len_sess_{length}");
+    let mark = format!("BSH_MATRIX_MARK={case}");
+    let mut raw = vec![23, (length >> 16) as u8, (length >> 8) as u8, length as u8];
+    if length <= SESSION_CAP {
+        raw.extend_from_slice(&vec![b'A'; length as usize]);
+    }
+    let r = drive_remote(DriveOpts {
+        block_len: cmd.len() as u32,
+        block: Some(cmd.clone()),
+        exec_raw: None,
+        exec_eof: false,
+        actions: vec![Action::Raw(raw), Action::Eof],
+        deadline: CASE_TIMEOUT,
+        argv: None,
+        env: Some(vec![("BSH_MATRIX_MARK".to_string(), case.to_string())]),
+        stderr_pipe: true,
+        on_spawn: None,
+    })
+    .expect("len sess: the session regressed to a hang");
+    scavenge_cmdline(&cmd, mark.as_bytes(), libc::SIGKILL);
+    let class = if length <= SESSION_CAP {
+        "data_accepted"
+    } else {
+        "data_over_cap"
+    };
+    (class, observe_remote(&r))
+}
+
+/// One session data length at the master demux: the script's
+/// StdoutData frame declares `length` bytes (the payload rides for the
+/// accepted lengths; the over-cap refusal precedes any payload byte).
+/// The accepted frame relays and the session settles on the peer's
+/// status (7); the over-cap frame faults the demux and settles the
+/// same (the split is journal-resolved).
+fn len_master_demux_data(length: u32) -> (&'static str, String) {
+    let case = format!("len_demux_{length}");
+    let mut script = vec![17, 0, 0, 0, 20, 0, 0, 0, 21, 0, 0, 0];
+    script.extend_from_slice(&[24, (length >> 16) as u8, (length >> 8) as u8, length as u8]);
+    if length <= SESSION_CAP {
+        script.extend_from_slice(&vec![b'A'; length as usize]);
+    }
+    let (rc, out, err, capture) = drive_master_scripted(&case, &script, false, 7, M_CMD);
+    let class = if length == 0 {
+        "len_0"
+    } else if length == 1 {
+        "len_1"
+    } else if length == SESSION_CAP {
+        "len_65532"
+    } else {
+        "over_cap"
+    };
+    (class, observe_demux_len(rc, &out, &err, &capture))
+}
+
+/// One exec block length at the remote exec position: the block is a
+/// single argument of `length - 1` 'A' bytes plus its NUL terminator.
+/// At or under the cap the block is accepted (ExecAck) and the child's
+/// exec fails E2BIG — past MAX_ARG_STRLEN, a single argument of this
+/// size classifies byte 2: the SpawnFault 125 report, the remote
+/// process exits 0.  Over the cap the refusal precedes any payload
+/// byte: ExecNAK, 125, no report.
+fn len_exec_block_cap(length: u32) -> (&'static str, String) {
+    let mut block = vec![b'A'; length as usize - 1];
+    block.push(0);
+    let r = drive_remote(DriveOpts {
+        block_len: length,
+        block: if length > MAX_CMD_BLOCK {
+            None
+        } else {
+            Some(block)
+        },
+        exec_raw: None,
+        exec_eof: false,
+        actions: vec![],
+        deadline: CASE_TIMEOUT,
+        argv: None,
+        env: None,
+        stderr_pipe: true,
+        on_spawn: None,
+    })
+    .expect("len exec: the boot regressed to a hang");
+    let class = if length > MAX_CMD_BLOCK {
+        "over_cap_nak"
+    } else {
+        "at_or_under_cap_e2big"
+    };
+    (class, observe_remote(&r))
+}
+
+/// One spawn-fault payload length at the master's report position:
+/// the SpawnFault (22) declares `length` payload bytes — the u16 head
+/// 127 plus filler to the declared length (length ≥ 2); the bare
+/// header (length 0) and the single byte (length 1) sit under the
+/// 2-byte floor.  Under the floor or over the cap: the no-report
+/// class, 125.  At or under the cap: the master returns the head's
+/// code (127).
+fn len_spawn_fault_cap(length: u32) -> (&'static str, String) {
+    let case = format!("len_fault_{length}");
+    let mut script = vec![17, 0, 0, 0, 20, 0, 0, 0];
+    let mut frame = vec![22, (length >> 16) as u8, (length >> 8) as u8, length as u8];
+    if length >= 2 {
+        frame.extend_from_slice(&[0x00, 0x7f]); // the u16 head: 127
+        frame.extend_from_slice(&vec![b'M'; (length - 2) as usize]);
+    } else if length == 1 {
+        frame.push(0x00);
+    }
+    script.extend_from_slice(&frame);
+    let (rc, out, err, capture) = drive_master_scripted(&case, &script, false, 7, M_CMD);
+    let class = if length <= 1 {
+        "under_floor"
+    } else if length <= MAX_SPAWN_FAULT {
+        "valid"
+    } else {
+        "over_cap"
+    };
+    (class, observe_master(rc, &out, &err, &capture))
+}
+
+/// A close code with a nonzero length at the remote parser: the read
+/// fails the frame expectation (wire §3.5.4 length discipline) — 124
+/// with the child alive (main P8).  Every close position (26/27/28).
+fn len_close_nonzero_remote(code: u8) -> (&'static str, String) {
+    let cmd = enc(&["sleep", "30"]);
+    let case = format!("len_close_r_{code}");
+    let mark = format!("BSH_MATRIX_MARK={case}");
+    let mut raw = vec![code, 0, 0, 5];
+    raw.extend_from_slice(b"abcde");
+    let r = drive_remote(DriveOpts {
+        block_len: cmd.len() as u32,
+        block: Some(cmd.clone()),
+        exec_raw: None,
+        exec_eof: false,
+        actions: vec![Action::Raw(raw), Action::Eof],
+        deadline: CASE_TIMEOUT,
+        argv: None,
+        env: Some(vec![("BSH_MATRIX_MARK".to_string(), case.to_string())]),
+        stderr_pipe: true,
+        on_spawn: None,
+    })
+    .expect("len close: the session regressed to a hang");
+    scavenge_cmdline(&cmd, mark.as_bytes(), libc::SIGKILL);
+    ("remote_124", observe_remote(&r))
+}
+
+/// A close code with a nonzero length at the master demux: the same
+/// frame-expectation violation — the protocol error settles on the
+/// peer's status (7).  Every close position (26/27/28).
+fn len_close_nonzero_master(code: u8) -> (&'static str, String) {
+    let case = format!("len_close_m_{code}");
+    let mut script = vec![17, 0, 0, 0, 20, 0, 0, 0, 21, 0, 0, 0];
+    script.extend_from_slice(&[code, 0, 0, 5, b'a', b'b', b'c', b'd', b'e']);
+    let (rc, out, err, capture) = drive_master_scripted(&case, &script, false, 7, M_CMD);
+    ("master_7", observe_master(rc, &out, &err, &capture))
+}
+
+#[test]
+fn len_sess_data() {
+    for length in [0u32, 1, SESSION_CAP, SESSION_CAP + 1, 0xFF_FFFF] {
+        let (class, observed) = len_remote_session_data(length);
+        check_sweep_golden("len_sess_data", class, &observed);
+    }
+}
+
+#[test]
+fn len_demux_data() {
+    for length in [0u32, 1, SESSION_CAP, SESSION_CAP + 1, 0xFF_FFFF] {
+        let (class, observed) = len_master_demux_data(length);
+        check_sweep_golden("len_demux_data", class, &observed);
+    }
+}
+
+#[test]
+fn len_exec_cap() {
+    for length in [MAX_CMD_BLOCK - 1, MAX_CMD_BLOCK, MAX_CMD_BLOCK + 1] {
+        let (class, observed) = len_exec_block_cap(length);
+        check_sweep_golden("len_exec_cap", class, &observed);
+    }
+}
+
+#[test]
+fn len_report_cap() {
+    for length in [0u32, 1, MAX_SPAWN_FAULT - 1, MAX_SPAWN_FAULT, MAX_SPAWN_FAULT + 1] {
+        let (class, observed) = len_spawn_fault_cap(length);
+        check_sweep_golden("len_report_cap", class, &observed);
+    }
+}
+
+#[test]
+fn len_close_nonzero_length() {
+    for code in [26u8, 27, 28] {
+        let (class, observed) = len_close_nonzero_remote(code);
+        check_sweep_golden("len_close_nonzero", class, &observed);
+        let (class, observed) = len_close_nonzero_master(code);
+        check_sweep_golden("len_close_nonzero", class, &observed);
+    }
 }
