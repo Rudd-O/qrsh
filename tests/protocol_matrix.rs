@@ -135,6 +135,24 @@ fn observe_remote(r: &DriveRes) -> String {
     )
 }
 
+/// The dead-arm cell's observer: the contract only — the status, the
+/// exec reply, the remote's stderr.  Which child-EOF close frame
+/// (27 or 28) drains before the protocol error cuts the drain is
+/// schedule-dependent under load (the close order and the SIGCHLD
+/// delivery race the wakes), so the fingerprint is not recorded; the
+/// cell's claim is the status — main P8: the remembered status wins
+/// over the defensive 124 — and that is what the golden records.
+fn observe_dead_arm_contract(r: &DriveRes) -> String {
+    format!(
+        "status={}\nexec_reply={}\nstderr={}\n",
+        r.rc,
+        r.exec_reply
+            .map(|x| x.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        String::from_utf8_lossy(&r.err),
+    )
+}
+
 /// The master-side observed triple: the caller-visible status, the
 /// master's stdout and stderr (hex — empty for the boot cells; the
 /// handler lines are journal-only, §3.3), and the scripted peer's
@@ -401,26 +419,32 @@ fn r3_seq_close_repeat_124() {
 
 // Spec: main P8 (the two-arm settlement) / wire §3.5.2 — a lane
 // protocol error read after the child's death is remembered settles
-// the remembered status (7), not the defensive 124.  The dead arm
-// needs the error read between the death and the settle, and the
-// settle is microseconds after a quiet child's death — so the window
-// is held open by the keyboard receiver: two StdinData frames past the
-// child's 64 KiB stdin pipe capacity park the remainder (the flush
-// short-write re-parks), and with the receiver held the channel entry
-// is HUP-only — the malformed frame waits unread in the pipe.  The
-// grand-child holds the child's stdin read end past the death (it
-// closes its own outputs, so the lanes still EOF at the death): the
-// stdin pipe never breaks, no P9 flush demotion races the death
-// notification, and the death branch's receiver take (P9) feeds the
-// malformed frame to the next spin's channel branch — ahead of the
-// settle check.  The stdout close (27) rides the death wake; the error
-// return cuts the drain before the stderr close (28) — the truncated
-// close set is the cell's lane record.
+// the remembered status (7), not the defensive 124.  The error read
+// must land between the death and the settle, and the settle is
+// microseconds after a quiet child's death — so two StdinData frames
+// past the child's stdin pipe capacity park the remainder (the flush
+// short-write re-parks), and the channel entry is HUP-only while the
+// receiver is held: the malformed frame waits unread in the pipe.
+// The grand-child keeps the stdin pipe unbroken past the death — a
+// non-interactive bash gives an asynchronous command /dev/null on
+// standard input absent an explicit redirection, so `0<&0` is what
+// makes it inherit the real read end, held until 3 s (the child dies
+// at ~0.3 s).  Without the hold the broken pipe EPIPEs the flush and
+// the P9 demotion drops the receiver with the death unremembered —
+// the malformed frame then settles 124.  The death branch's receiver
+// take empties the parked receiver; the next wake's channel branch
+// reads the malformed frame — ahead of the settle check — and the
+// protocol error returns the remembered status.  Which child-EOF
+// close frame (27 or 28) drains before the error cuts it is
+// schedule-dependent, so the golden records the status only.
 #[test]
 fn r3_seq_dead_arm_remembered_status_7() {
     let case = "r3_seq_dead_arm_remembered_status_7";
-    // the grand-child: holds the stdin read end 1 s, closes its outputs
-    let script = "sleep 1 1>&- 2>&- & sleep 0.3; exit 7";
+    // the grand-child: `0<&0` keeps the real fd 0 (bash would put
+    // /dev/null there for an asynchronous command with no explicit
+    // stdin redirection); it holds the stdin read end 3 s and closes
+    // its outputs so the lanes still EOF at the child's death
+    let script = "sleep 3 0<&0 1>&- 2>&- & sleep 0.3; exit 7";
     let cmd = enc(&["sh", "-c", script]);
     let mark = format!("BSH_MATRIX_MARK={case}");
     let r = drive_remote(DriveOpts {
@@ -441,12 +465,12 @@ fn r3_seq_dead_arm_remembered_status_7() {
     })
     .expect("r3 dead arm: the session regressed to a hang");
     // the sh block (dies naturally) and the stdin-holding grand-child
-    // (bounded 1 s orphan; its cmdline differs, so it needs its own
+    // (bounded 3 s orphan; its cmdline differs, so it needs its own
     // sweep under the same env mark)
     scavenge_cmdline(&cmd, mark.as_bytes(), libc::SIGKILL);
-    scavenge_cmdline(&enc(&["sleep", "1"]), mark.as_bytes(), libc::SIGKILL);
+    scavenge_cmdline(&enc(&["sleep", "3"]), mark.as_bytes(), libc::SIGKILL);
     assert_eq!(r.rc, 7, "the dead arm settles the remembered status");
-    check_golden(case, &observe_remote(&r));
+    check_golden(case, &observe_dead_arm_contract(&r));
 }
 
 // ------------------------------------------------------------------

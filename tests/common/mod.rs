@@ -1019,15 +1019,48 @@ fn chan_read(fd: &OwnedFd, buf: &mut [u8], deadline: &Instant) -> std::io::Resul
     }
 }
 
-fn chan_write(fd: &OwnedFd, mut buf: &[u8]) -> std::io::Result<()> {
+/// Write `buf` to the channel, bounded by the case deadline.  A raw
+/// `write` on a full pipe blocks until the reader drains it; with the
+/// remote gone and the harness still holding the read end (the
+/// `Command` keeps it open past the child), no EPIPE ends the block,
+/// so each slice polls POLLOUT first and the deadline turns a wedged
+/// pipe into a visible failure instead of a hang.
+fn chan_write(fd: &OwnedFd, mut buf: &[u8], deadline: &Instant) -> std::io::Result<()> {
+    use std::io::ErrorKind;
     let raw = fd.as_fd().as_raw_fd();
     while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "channel deadline"));
+        }
+        let ms = (left.as_millis().min(10) as i32).clamp(1, 10);
+        let mut pfd = [libc::pollfd {
+            fd: raw,
+            events: libc::POLLOUT,
+            revents: 0,
+        }];
+        let r = unsafe { libc::poll(pfd.as_mut_ptr(), 1, ms) };
+        if r == 0 {
+            // no space yet within the slice: re-check the deadline and
+            // poll again (the deadline, not the slice, ends the wait)
+            continue;
+        }
+        if r < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
         let n = unsafe { libc::write(raw, buf.as_ptr() as *const libc::c_void, buf.len()) };
         if n >= 0 {
             buf = &buf[n as usize..];
         } else {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
+            // EAGAIN: the slice found no room after all (the poll said
+            // ready, the write still yielded) — re-poll and retry; the
+            // deadline, not the write, ends the wait
+            if err.kind() == ErrorKind::Interrupted || err.kind() == ErrorKind::WouldBlock {
                 continue;
             }
             return Err(err);
@@ -1079,6 +1112,23 @@ fn cloexec(fd: &OwnedFd) {
     }
 }
 
+/// Put the channel write end in non-blocking mode.  `chan_write`
+/// polls POLLOUT and writes in slices, so a full pipe must return
+/// EAGAIN (or a short count) rather than block the driver thread
+/// past the case deadline: the harness keeps the channel read end
+/// open in the `Command`, so no EPIPE ends a blocked write when the
+/// remote exits.  The poll slices carry the deadline; this only makes
+/// the write itself yield.
+fn nonblock(fd: &OwnedFd) {
+    let raw = fd.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(raw, libc::F_GETFL);
+        if fl >= 0 {
+            let _ = libc::fcntl(raw, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+}
+
 pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
     use std::io::pipe;
     let (r_in, w_in) = pipe().map_err(|e| format!("pipe: {e}"))?;
@@ -1093,6 +1143,10 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
     cloexec(&w_in);
     cloexec(&r_out);
     cloexec(&w_out);
+    // the channel write end is non-blocking: a full pipe returns EAGAIN
+    // to chan_write instead of blocking the driver thread (the read end
+    // stays open in the Command, so no EPIPE ends a blocked write)
+    nonblock(&w_in);
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..]);
     if let Some(env) = &opts.env {
@@ -1157,7 +1211,7 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
             }
         }
     }
-    chan_write(rw.as_ref().ok_or("drive: channel already closed")?, &request)
+    chan_write(rw.as_ref().ok_or("drive: channel already closed")?, &request, &deadline)
         .map_err(|e| format!("exec request write: {e}"))?;
     // the premature-EOF classes: the write end closes after the
     // (partial) exec write, so the remote's next read is EOF
@@ -1207,6 +1261,7 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
                     chan_write(
                         rw.as_ref().ok_or("drive: eof already announced")?,
                         &frame(*n, true, payload),
+                        &deadline,
                     )
                     .map_err(|e| format!("io frame: {e}"))?;
                 }
@@ -1214,6 +1269,7 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
                     chan_write(
                         rw.as_ref().ok_or("drive: eof already announced")?,
                         &frame(*n, false, &[]),
+                        &deadline,
                     )
                     .map_err(|e| format!("close frame: {e}"))?;
                 }
@@ -1221,6 +1277,7 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
                     chan_write(
                         rw.as_ref().ok_or("drive: eof already announced")?,
                         bytes,
+                        &deadline,
                     )
                     .map_err(|e| format!("raw write: {e}"))?;
                 }
