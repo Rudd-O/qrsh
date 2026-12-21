@@ -268,8 +268,8 @@ impl Protocol for Spawn {
         // code rides the frame, the process exit is carried
         // separately: exit 0 on the exec rows — the frame carries
         // the code; every pre-fork boot failure — pipe, wiring,
-        // fork — and the err-lane phase's corrupt-lane row exit 1).  The
-        // fixed order: the frame leaves before the `Started` line
+        // fork — and the err-lane phase's corrupt-lane row exit 124).
+        // The fixed order: the frame leaves before the `Started` line
         // `finish` writes next.
         match boot_child(&self.cmd, chld_rd) {
             Boot::Spawned {

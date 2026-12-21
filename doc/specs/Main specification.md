@@ -864,7 +864,7 @@ which bounds the phase by construction (D2-compliant):
 | **EOF** | clean: the err lane is closed, so the exec had completed (or the child died before exec without writing a byte — indistinguishable, and settled the same way). Close the lane; **the clean report** (the no-payload `SpawnConfirmation`, §3.4); enter the session loop, which reaps the child and reports its real status if it is already dead. |
 | **byte `1`** | classified "cannot execute": the report **127** — a `SpawnFault` with the code and the message `cannot execute <cmd>: no such file or directory`; **the report carries the code — the remote process exits 0**. |
 | **byte `2`** | same class: the report **125**, message `cannot execute <cmd>: exec failed`; process exit 0. |
-| **any other byte** | corrupt-lane-byte class: the report **125**, message `child died before exec`; process exit **1** (as with the pre-fork pipe/wiring/fork failures of §4.4.3 — the boot failures that exit nonzero). |
+| **any other byte** | corrupt-lane-byte class: the report **125**, message `child died before exec`; process exit **124** (as with the pre-fork pipe/wiring/fork failures of §4.4.3 — the boot failures that exit nonzero). |
 | EAGAIN / read fault | re-poll — the lane is momentarily empty (or the read errored); the settling event is still coming, and it may be the death wake. |
 
 Branch order on each wake: the err-lane read is judged **first**; the
@@ -882,8 +882,8 @@ The spawn-failure resolution, on the wire, is: the fault report (a
 `SpawnFault`, code `125`/`127` + message) on the channel, an error
 line in the role's log, then the remote process exits —
 classified-byte rows with `0`, the corrupt-lane-byte row and the
-pre-fork pipe/wiring/fork failures of §4.4.3 with `1` — and the master
-reads the report and settles it (§4.3.5); the process exit,
+pre-fork pipe/wiring/fork failures of §4.4.3 with `124` — and the
+master reads the report and settles it (§4.3.5); the process exit,
 whatever it is, is irrelevant to it.
 
 #### 4.4.5 The spawn report
@@ -1088,7 +1088,7 @@ wire spec §3.5.4).
    |---|---|---|---|
    | `ENOENT`, `EACCES`, `ENOEXEC` from `execve` | **127** | `cannot execute <cmd>: no such file or directory` | 0 |
    | any other errno from `execve` (incl. `E2BIG`) | **125** | `cannot execute <cmd>: exec failed` | 0 |
-   | a non-`{1,2}` byte at either err-lane read (corrupt lane) | **125** | `child died before exec` | **1** |
+   | a non-`{1,2}` byte at either err-lane read (corrupt lane) | **125** | `child died before exec` | **124** |
 
    `<cmd>` is the command list in the display form of §4.1 (quote-safe,
    ellipsized). A child that *died* without writing a byte leaves the

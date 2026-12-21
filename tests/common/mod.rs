@@ -913,6 +913,12 @@ pub enum Action {
     /// write end: the remote's next channel write EPIPEs (P10), but
     /// its stdin never sees EOF.
     Abort,
+    /// Write exact bytes to the channel, bypassing the `frame()`
+    /// codec (Extended test plan §3.1): the malformation vocabulary
+    /// the framed actions cannot express — a truncated header, a
+    /// corrupt length, a bare code byte, a code outside 23–28, a
+    /// frame split across wakes.
+    Raw(Vec<u8>),
 }
 
 pub struct DriveRes {
@@ -938,6 +944,17 @@ pub struct DriveOpts {
     /// and the length only (the empty-block class, and the capacity
     /// check, which fires before a payload byte would move).
     pub block: Option<Vec<u8>>,
+    /// Exact bytes replacing the constructed `ExecRequest` write
+    /// (Extended test plan §3.1): the exec-position malformations
+    /// the fixed handshake cannot express — a wrong code byte, a
+    /// header cut mid-length, a payload cut short. None builds the
+    /// standard frame from `block_len`/`block`.
+    pub exec_raw: Option<Vec<u8>>,
+    /// Close the channel's write end after the exec write and before
+    /// the reply read: the remote sees EOF mid-handshake (the
+    /// premature-EOF refusal classes). Only meaningful with
+    /// `exec_raw`.
+    pub exec_eof: bool,
     pub actions: Vec<Action>,
     pub deadline: Duration,
     /// Replacement argv (the psn case launches under the bare `qrsh`
@@ -1124,14 +1141,26 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
         ));
     }
     let mut request = Vec::with_capacity(4 + opts.block.as_ref().map_or(0, Vec::len));
-    request.push(18); // the ExecRequest frame code
-    let l = opts.block_len;
-    request.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8]);
-    if let Some(block) = &opts.block {
-        request.extend_from_slice(block);
+    match &opts.exec_raw {
+        // the malformation path (Extended test plan §3.1): the exact
+        // bytes ride the channel in place of the constructed frame
+        Some(raw) => request.extend_from_slice(raw),
+        None => {
+            request.push(18); // the ExecRequest frame code
+            let l = opts.block_len;
+            request.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8]);
+            if let Some(block) = &opts.block {
+                request.extend_from_slice(block);
+            }
+        }
     }
     chan_write(rw.as_ref().ok_or("drive: channel already closed")?, &request)
         .map_err(|e| format!("exec request write: {e}"))?;
+    // the premature-EOF classes: the write end closes after the
+    // (partial) exec write, so the remote's next read is EOF
+    if opts.exec_eof {
+        rw = None;
+    }
     let exec_reply = read_control_header(
         ro.as_ref().ok_or("drive: channel already closed")?,
         &deadline,
@@ -1184,6 +1213,13 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
                         &frame(*n, false, &[]),
                     )
                     .map_err(|e| format!("close frame: {e}"))?;
+                }
+                Action::Raw(bytes) => {
+                    chan_write(
+                        rw.as_ref().ok_or("drive: eof already announced")?,
+                        bytes,
+                    )
+                    .map_err(|e| format!("raw write: {e}"))?;
                 }
                 Action::Eof => eof = true,
                 Action::Abort => {

@@ -23,6 +23,8 @@ fn drive(
     drive_remote(DriveOpts {
         block_len,
         block,
+        exec_raw: None,
+        exec_eof: false,
         actions: vec![],
         deadline,
         argv: None,

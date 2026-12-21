@@ -518,6 +518,7 @@ impl Protocol for BootstrapDelivery {
                     self.chld_rd,
                     self.pid,
                     "channel closed while delivering the bootstrap",
+                    true,
                 ),
             });
         }
@@ -604,6 +605,7 @@ impl Protocol for Handshake {
                     self.chld_rd,
                     self.pid,
                     "channel closed while receiving the readiness frame",
+                    true,
                 ));
             }
             // a wrong code byte — the residue's leading byte, or a
@@ -615,6 +617,7 @@ impl Protocol for Handshake {
                     self.chld_rd,
                     self.pid,
                     &format!("readiness frame read failed: {e}"),
+                    false,
                 ));
             }
         }
@@ -630,6 +633,7 @@ impl Protocol for Handshake {
                 self.chld_rd,
                 self.pid,
                 "channel closed while sending the exec request",
+                true,
             ));
         }
         // Up to here, the command has been written successfully.
@@ -666,6 +670,7 @@ impl Protocol for Handshake {
                     self.chld_rd,
                     self.pid,
                     "channel closed while receiving the exec reply",
+                    true,
                 ));
             }
             // a wrong code byte — protocol violation or corruption
@@ -678,6 +683,7 @@ impl Protocol for Handshake {
                     self.chld_rd,
                     self.pid,
                     &format!("exec reply read failed: {e}"),
+                    false,
                 ));
             }
         }
@@ -1417,8 +1423,9 @@ fn scrape_confirmation(ch_r: RawFd, scratch: &mut [u8]) -> Option<(u16, Vec<u8>)
 /// it is readable); the proxy's own death is the report — a refused
 /// request (the real client's "Request refused") dies the proxy
 /// with the channel empty — so the master reaps it (reaping site 2:
-/// drain the death pipe, non-blocking `waitpid`, section 5.3) and
-/// settles on the proxy's status; only when that status is also
+/// the death-pipe drain where the channel is closed, then the
+/// non-blocking `waitpid`, section 5.3) and settles on the proxy's
+/// status; only when that status is also
 /// unreadable (the defensive post-fork reap already took it — or
 /// the proxy is still alive, the wrong-frame protocol-violation
 /// case) does the wire spec §3.4 125 "no confirmation / the service did not
@@ -1426,14 +1433,24 @@ fn scrape_confirmation(ch_r: RawFd, scratch: &mut [u8]) -> Option<(u16, Vec<u8>)
 /// position and the channel state — a closed channel (a write EPIPE, a
 /// read EOF) or a wrong frame on the channel — and rides both
 /// settlement lines.
-fn proxy_death_report(chld_rd: RawFd, pid: libc::pid_t, context: &str) -> Outcome {
-    // reaping site 2: the proxy-death reaping — a closed channel
-    // (write EPIPE, read EOF) proves the proxy is gone and its
-    // status is the report; a wrong frame on the channel is the dead
-    // remote's residue (the proxy is gone — same report) or a
-    // protocol violation (the proxy may be alive — the 125 class
-    // below)
-    let _ = procx::read_some(chld_rd, &mut [0u8; 64]);
+fn proxy_death_report(
+    chld_rd: RawFd,
+    pid: libc::pid_t,
+    context: &str,
+    await_death: bool,
+) -> Outcome {
+    // reaping site 2: the proxy-death reaping.  `await_death` names
+    // the channel state.  With it (a closed channel — write EPIPE,
+    // read EOF) the proxy is going away and its status is owed: the
+    // blocking drain waits for the death the close proves, so the
+    // reap below finds the zombie and reports the true status.
+    // Without it (a wrong frame) the proxy may be alive — a blocking
+    // drain would hang on a death that may not come — so the reap
+    // runs straight: the status when the proxy is already gone (the
+    // dead remote's residue), else the 125 silence class.
+    if await_death {
+        let _ = procx::read_some(chld_rd, &mut [0u8; 64]);
+    }
     match procx::waitpid_nb(pid) {
         Some(st) => {
             log::master_error(&format!(

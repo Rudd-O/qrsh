@@ -40,6 +40,8 @@ fn basic(cmd: &[&str], actions: Vec<Action>) -> DriveOpts {
     DriveOpts {
         block_len: block.len() as u32,
         block: Some(block),
+        exec_raw: None,
+        exec_eof: false,
         actions,
         deadline: DRIVET,
         argv: None,
