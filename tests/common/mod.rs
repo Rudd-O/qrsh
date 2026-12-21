@@ -1024,33 +1024,63 @@ fn chan_read(fd: &OwnedFd, buf: &mut [u8], deadline: &Instant) -> std::io::Resul
 /// remote gone and the harness still holding the read end (the
 /// `Command` keeps it open past the child), no EPIPE ends the block,
 /// so each slice polls POLLOUT first and the deadline turns a wedged
-/// pipe into a visible failure instead of a hang.
-fn chan_write(fd: &OwnedFd, mut buf: &[u8], deadline: &Instant) -> std::io::Result<()> {
+/// pipe into a visible failure instead of a hang.  `peer` is the
+/// remote's stdout read end: it is polled alongside, and its POLLHUP
+/// (the remote exited, so the channel read end will never drain) ends
+/// the write as a broken pipe instead of waiting out the deadline.
+fn chan_write(
+    fd: &OwnedFd,
+    mut buf: &[u8],
+    deadline: &Instant,
+    peer: Option<&OwnedFd>,
+) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let raw = fd.as_fd().as_raw_fd();
+    let peer_raw = match peer {
+        Some(p) => p.as_fd().as_raw_fd(),
+        None => -1,
+    };
+    let npfds = if peer.is_some() { 2 } else { 1 };
     while !buf.is_empty() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(std::io::Error::new(ErrorKind::TimedOut, "channel deadline"));
         }
         let ms = (left.as_millis().min(10) as i32).clamp(1, 10);
-        let mut pfd = [libc::pollfd {
-            fd: raw,
-            events: libc::POLLOUT,
-            revents: 0,
-        }];
-        let r = unsafe { libc::poll(pfd.as_mut_ptr(), 1, ms) };
-        if r == 0 {
-            // no space yet within the slice: re-check the deadline and
-            // poll again (the deadline, not the slice, ends the wait)
-            continue;
-        }
+        let mut pfd = [
+            libc::pollfd {
+                fd: raw,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: peer_raw,
+                // POLLHUP/ERR/NVAL report regardless of the mask; data
+                // on the peer must not wake this poll (a busy-spin
+                // against a full channel pipe would follow)
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let r = unsafe { libc::poll(pfd.as_mut_ptr(), npfds as libc::nfds_t, ms) };
         if r < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == ErrorKind::Interrupted {
                 continue;
             }
             return Err(err);
+        }
+        // remote exited: its stdout hung up, so the channel read end
+        // is gone and the pipe will never drain — end the write here
+        if peer.is_some()
+            && pfd[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        {
+            return Err(std::io::Error::new(ErrorKind::BrokenPipe, "peer gone"));
+        }
+        if r == 0 {
+            // no space yet within the slice: re-check the deadline and
+            // poll again (the deadline, not the slice, ends the wait)
+            continue;
         }
         let n = unsafe { libc::write(raw, buf.as_ptr() as *const libc::c_void, buf.len()) };
         if n >= 0 {
@@ -1211,8 +1241,13 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
             }
         }
     }
-    chan_write(rw.as_ref().ok_or("drive: channel already closed")?, &request, &deadline)
-        .map_err(|e| format!("exec request write: {e}"))?;
+    chan_write(
+        rw.as_ref().ok_or("drive: channel already closed")?,
+        &request,
+        &deadline,
+        None,
+    )
+    .map_err(|e| format!("exec request write: {e}"))?;
     // the premature-EOF classes: the write end closes after the
     // (partial) exec write, so the remote's next read is EOF
     if opts.exec_eof {
@@ -1240,6 +1275,7 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
     let mut eof = false;
     let mut reaped: Option<ExitStatus> = None;
     let mut aborted = false;
+    let mut peer_gone = false;
     let mut acc: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 128 * 1024];
     loop {
@@ -1255,31 +1291,52 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
         }
         // 2) run every action whose start time has come
         let now = Instant::now();
-        while si < sched.len() && sched[si].0 <= now {
+        while si < sched.len() && !peer_gone && sched[si].0 <= now {
             match &opts.actions[sched[si].1] {
                 Action::Io(n, payload) => {
-                    chan_write(
+                    let w = chan_write(
                         rw.as_ref().ok_or("drive: eof already announced")?,
                         &frame(*n, true, payload),
                         &deadline,
-                    )
-                    .map_err(|e| format!("io frame: {e}"))?;
+                        ro.as_ref(),
+                    );
+                    match w {
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                            peer_gone = true
+                        }
+                        Err(e) => return Err(format!("io frame: {e}")),
+                        Ok(()) => {}
+                    }
                 }
                 Action::Close(n) => {
-                    chan_write(
+                    let w = chan_write(
                         rw.as_ref().ok_or("drive: eof already announced")?,
                         &frame(*n, false, &[]),
                         &deadline,
-                    )
-                    .map_err(|e| format!("close frame: {e}"))?;
+                        ro.as_ref(),
+                    );
+                    match w {
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                            peer_gone = true
+                        }
+                        Err(e) => return Err(format!("close frame: {e}")),
+                        Ok(()) => {}
+                    }
                 }
                 Action::Raw(bytes) => {
-                    chan_write(
+                    let w = chan_write(
                         rw.as_ref().ok_or("drive: eof already announced")?,
                         bytes,
                         &deadline,
-                    )
-                    .map_err(|e| format!("raw write: {e}"))?;
+                        ro.as_ref(),
+                    );
+                    match w {
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                            peer_gone = true
+                        }
+                        Err(e) => return Err(format!("raw write: {e}")),
+                        Ok(()) => {}
+                    }
                 }
                 Action::Eof => eof = true,
                 Action::Abort => {
@@ -1323,7 +1380,11 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
         // own Child bookkeeping may keep the pipe open past it, so
         // we do not block on channel EOF -- the drain below only
         // matters while the remote is alive and can still send.
-        if reaped.is_none() {
+        // A peer-gone write ends the action loop, but the remote may
+        // have queued its last bytes before it exited: keep looping so
+        // the stdout drain reads them; EOF then ends the case and the
+        // post-loop reap collects the status
+        if reaped.is_none() && !peer_gone {
             if let Some(s) = child.try_wait().ok().flatten() {
                 reaped = Some(s);
                 break;
