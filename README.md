@@ -110,8 +110,8 @@ Exit codes
 
 The session exits with the remote command's own status, as `ssh`
 does; `qrsh`'s own failures settle on reserved codes (**126** is
-the Qubes policy refusing the call).  The full list:
-`doc/specs/Exit codes.md`.
+the Qubes policy refusing the call).  The full list is in
+document [doc/specs/Exit codes.md](doc/specs/Exit%20codes.md).
 
 Enabling qrsh access to dom0
 ----------------------------------------
