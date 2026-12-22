@@ -27,6 +27,14 @@ qubes.VMShell) and the remote (on the called VM, executed
 fileless from the artifact the master streams over the
 channel — no installation on the called side).
 
+%package bombshell-client
+Summary:        bombshell-client alias for the qrsh client binary
+Obsoletes:      ansible-qubes
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+
+%description bombshell-client
+Compatibility shim for qrsh to provide bombshell-client functionality.
+
 %prep
 %autosetup -n %{name}-%{version}
 %cargo_prep
@@ -41,6 +49,7 @@ file target/rpm/qrsh | grep -qE 'statically linked|static-pie linked'
 %install
 %cargo_install
 rm -f %{buildroot}%{_bindir}/fake-qrsh-proxy
+ln -s qrsh %{buildroot}%{_bindir}/bombshell-client
 
 %check
 %cargo_test
@@ -49,6 +58,13 @@ rm -f %{buildroot}%{_bindir}/fake-qrsh-proxy
 %attr(0755, root, root) %{_bindir}/qrsh
 %doc README.md
 
+%files bombshell-client
+%{_bindir}/bombshell-client
+
 %changelog
+* Tue Dec 22 2026 Manuel Amador (Rudd-O) <rudd-o@rudd-o.com> - 0.1.0-%{mybuildnumber}
+- Add qrsh-bombshell-client subpackage providing a bombshell-client symlink
+  to qrsh; obsoletes ansible-qubes.
+
 * Sat Nov 07 2026 Manuel Amador (Rudd-O) <rudd-o@rudd-o.com> - 0.1.0-%{mybuildnumber}
 - Initial release of qrsh.
