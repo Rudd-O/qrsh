@@ -78,3 +78,19 @@ hosts need the glibc-static archives.
 * Forbidden terminology: "gate", "pin".
 * Code comments and documentation language must be short, eschew metaphors
   instead using literal language, and always unambiguous.
+
+## Release process
+
+* Be sure you are in `master` branch and not in a worktree.
+* Confirm that the `origin` remote `master` branch matches the local one.
+* Bump spec version if the version in spec matches the latest `v<X>.<Y>.<Z>` tag.
+  * Version numbers in code are formatted `<MAJOR>.<MINOR>.<MICRO>`.
+  * Version numbers in tags are formatted `v<X>.<Y>.<Z>`.
+* Match the versions in other files to that version (I think the Cargo files
+  have a version too).
+* Stop for user review.
+* Commit, then tag (with a lightweight tag).
+* Push `master` to `buildserver` (`git push buildserver master`) and push
+  the tags to that remote too (`git push --tags buildserver`).
+* Await for user to confirm that the builds in the build server are green.
+* Push to `origin` — both the `master` branch and the tags.
