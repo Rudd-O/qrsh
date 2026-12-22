@@ -1,13 +1,15 @@
-qrsh: execute programs across Qubes OS VMs
-==========================================
+# qrsh: execute programs across Qubes OS VMs
 
 The computer program `qrsh` shipped in this toolkit uses the `qubes.VMShell`
 Qubes RPC service to provide an *interactive* session with a shell interpreter
 (or any program of your choice) from a VM to any other VM.
 
-The program builds as a single statically linked binary: at session start it
-streams a copy of itself over the channel to the called VM (length-verified
-before anything runs, so nothing is ever installed on the called side.
+This program supersedes `bombshell-client` from the
+[ansible-qubes](https://github.com/Rudd-O/ansible-qubes) project.  It is
+more than twice as fast and it has fewer on-system dependencies than the
+old program.  Like `bombshell-client`, at session start it streams a copy
+of itself over the qrexec channel to the called VM.  Unlike
+`bombshell-client`, this program is a single statically linked binary.
 
 `qrsh` and the other programs in this toolkit that
 depend on it, can be used to run operations from one VM to another,
@@ -38,8 +40,8 @@ before the session starts. The check protects the lane from a truncated or
 mis-counted delivery; it does not protect from a rogue master and does not
 claim to.
 
-Remote shell usage
-------------------
+
+## Remote shell usage
 
 ```sh
 qrsh <vmname> command-to-run [arguments...]
@@ -105,16 +107,14 @@ The rsync manpage documents the use of a special form of rsh to connect
 to remote hosts -- rsync's `--rsh` option can be used with `qrsh`
 to run rsync against other VMs as if they were normal SSH hosts.
 
-Exit codes
-----------
+### Exit codes
 
 The session exits with the remote command's own status, as `ssh`
 does; `qrsh`'s own failures settle on reserved codes (**126** is
 the Qubes policy refusing the call).  The full list is in
 document [doc/specs/Exit codes.md](doc/specs/Exit%20codes.md).
 
-Enabling qrsh access to dom0
-----------------------------------------
+### Enabling qrsh access to dom0
 
 `dom0` needs its `qubes.VMShell` service activated.  As `root` in `dom0`,
 create a file `/etc/qubes-rpc/qubes.VMShell` with mode `0755` and make
@@ -135,8 +135,86 @@ That's it -- `qrsh` should work against `dom0` now.  Of course,
 you can adjust the policy to have it not ask — do the security math
 on what that implies.
 
-License
--------
+## Installation
+
+`qrsh` is a single statically linked binary.  You can compile it from
+source, or build a Fedora RPM and install that.
+
+### Compiling from source
+
+You need a Rust toolchain (the Makefile expects the rustup stable) and
+the glibc static archives: the build enforces static linking through
+`.cargo/config.toml` (`-C target-feature=+crt-static`), so the host must
+provide them.  On a Fedora disposable VM:
+
+```sh
+sudo dnf install glibc-static
+```
+
+If you don't have Rust yet, install it with rustup and restart your
+shell afterwards:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Then build:
+
+```sh
+make client
+```
+
+`make client` compiles the release artifact and checks it (static
+linking and the 1.5 MiB size budget); the binary lands at
+`target/release/qrsh`.  The build is host-target only — there is no
+`--target` anywhere.
+
+Copy that binary into your template or standalone VM, placing it in
+a directory on your `PATH` and making it executable:
+
+```sh
+qvm-copy target/release/qrsh
+# choose the target VM
+# now, in the target VM
+mv ~/QubesIncoming/*/qrsh /usr/local/bin/ # or /usr/bin for templates
+chmod +x /usr/local/bin/qrsh
+```
+
+### Building the Fedora RPM
+
+To build an RPM you can install on Fedora:
+
+```sh
+make rpm
+```
+
+This packs a source tarball, runs `rpmbuild -ta` over it, and drops the
+binary RPM and the source RPM into the current directory.  The host needs
+`rpm-build` and the spec's build requirements:
+
+```sh
+sudo dnf install rpm-build
+sudo dnf builddep qrsh.spec
+```
+
+Then install the binary RPM (the `*.src.rpm` is the source package, for
+rebuilding rather than installing).  Move the built RPM into the target
+qube where you'll install it, then run:
+
+```sh
+sudo dnf install ./qrsh-*.x86_64.rpm
+```
+
+For a build isolated from your host — the way the project's CI builds —
+rebuild the source RPM with `mock`:
+
+```sh
+make srpm
+mock rebuild qrsh-*.src.rpm
+# You may need to point mock to the right jail with -rr /etc/mock/fedora...
+```
+
+## License
 
 This code is available to you under the terms of the GNU General
 Public License version 3 only.  The license terms are available in
