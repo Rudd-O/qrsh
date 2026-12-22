@@ -393,7 +393,7 @@ by construction (`echo yes` → `echo\0yes\0`, `N = 9`). Adjacent NULs
 | Step | Wire | Action |
 |---|---|---|
 | a | remote → 4 B | the no-payload `Ready` frame (code `17`, zero length) — the remote announces it is on the lane before any command byte moves. |
-| b | master reads 4 B | `17` ⇒ continue; a read fault settles by the proxy-death report (§4.3.4 item 3) — a genuine EIO keeps its own line (code 1). |
+| b | master reads 4 B | `17` ⇒ continue; a read fault settles by the proxy-death report (§4.3.4 item 3) — a genuine EIO keeps its own line (code 124). |
 | c | master → `4 + N` B | the `ExecRequest` frame, in one write: code `18`, a 3-byte big-endian `N` (the byte length of the argv block), then exactly the `N` block bytes. A failed write settles by the proxy-death report (§4.3.4 item 3). |
 | d | remote → 4 B | the remote reads the frame and judges it, in order — the length check first (`N > 4 MiB`, `MAX_CMD_BLOCK`, is refused **before any payload byte is transferred**), then the byte model — and answers with the exec reply: the no-payload `ExecAck` (code `20`, zero length) on acceptance, the no-payload `ExecNAK` (code `19`, zero length) on refusal and **exit 125** (the refusal class below). |
 | e | master reads 4 B | `20` ⇒ the confirmation phase (§4.3.5); `19` ⇒ the handler line `remote refused the command`, **exit 125**; a read fault settles as in step b. |

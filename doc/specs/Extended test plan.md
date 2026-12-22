@@ -1,6 +1,10 @@
 # Extended test plan — protocol-error discovery
 
-Status: **proposed design** (a plan, not a normative spec).
+Status: **deemed complete** (a plan, not a normative spec). Phases 1–2
+(§7) are implemented — `tests/protocol_matrix.rs` and the §3 harness
+extensions; the storm (level 2, §5 — phase 3), the §3.3 log-assertion
+layer, and the §4.8 fold into the main spec's §5.5 table are recorded
+as future work.
 Companion to `Main specification.md`, `Wire protocol.md`, and
 `Exit codes.md`, in this directory. This document specifies two
 new test layers over the existing local harnesses: a curated
@@ -115,7 +119,12 @@ One new hook set on the existing fake-proxy bin, following the
 * `BSH_FAKE_SCRIPT_EXIT=<n>` — the peer's exit status after the
   script (default 0);
 * `BSH_FAKE_SCRIPT_QUIET=<ms>` — the post-script drain window
-  (default 200; §3.2.1).
+  (default 200; §3.2.1);
+* `BSH_FAKE_SCRIPT_HOLD=1` — drain to stdin EOF, no idle exit (the
+  `hold` lifecycle's hook, §3.2.1);
+* `BSH_FAKE_SCRIPT_DONE=<path>` — written as the peer exits (the
+  capture-complete signal for the driver; no read-before-exit
+  race).
 
 After consuming the helper line as today, the peer:
 
@@ -177,13 +186,14 @@ fixed input script. The golden is a triple:
   `drive_remote`'s rc; master: the caller-visible status);
 * **lines** — the deterministic log surface. Remote side: stderr —
   the `eprintln` path carries the refusal and error lines, so the
-  golden asserts them; the journal surface stays SKIP-tolerant per
-  the existing convention. Master side: stderr carries only the
-  usage and proxy-launch lines; the handler lines (`proxy died,
-  …`, `remote refused the command`, `channel protocol error: …`)
-  are journal-only — the golden asserts them when the journal is
-  readable and skips when it is not, an extra layer, never the
-  core oracle;
+  golden asserts them. Master side: stderr carries only the usage
+  and proxy-launch lines; the handler lines (`proxy died, …`,
+  `remote refused the command`, `channel protocol error: …`) are
+  syslog-only, and the golden does not assert them. *Future work,
+  recorded:* the log-assertion layer over those handler lines is to
+  be done in the future, over the harness's private dgram tap
+  (`QRSH_LOG_SOCK`, §4.8 main) — an extra layer, never the core
+  oracle;
 * **frames** — the channel record. Remote side: the harnesses'
   strict demux of the remote's output (report + frames; the
   remote's own output is well-formed by construction). Master
@@ -298,8 +308,9 @@ wire; `lane_of`, frame.rs) — so 0 is out-of-set at both session
 parsers.  The one-of-two positions resolve by their own arms: at
 the reply 20 (Ack) proceeds while 19 (NAK) and every other code
 settle 125 — the NAK and unknown-code paths collapse to one
-observable triple, the distinction journal-resolved; at the report
-21 (clean) and 22 (fault) each resolve distinctly beside the rest.
+observable triple, the distinction carried by the handler line
+alone (syslog, outside the golden); at the report 21 (clean) and
+22 (fault) each resolve distinctly beside the rest.
 
 The master-side sweep runs with the peer in the `exit` lifecycle,
 the declared exit fixed at 7.  A wrong code faults the master at

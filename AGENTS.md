@@ -32,7 +32,7 @@ done, main spec §5.6).
   silent to consider the work done.
 - One test suite / one case: `cargo test --test <suite> <name-filter>`.
   Suites: `pattern_qa`, `remote_suite`, `master_suite`, `payload_fidelity`,
-  `bootstrap_suite`, `qubes_matrix`.
+  `bootstrap_suite`, `protocol_matrix`, `qubes_matrix`.
 - `make dist` / `srpm` / `rpm` — Fedora mock build inputs (Jenkinsfile →
   `genericFedoraRPMPipeline`); the distro version is read from `qrsh.spec`,
   keep it in sync with `Cargo.toml`.
@@ -56,14 +56,20 @@ hosts need the glibc-static archives.
 - `tests/fake_proxy/bin.rs` — `fake-qrsh-proxy`, a test-only `[[bin]]` that
   stands in for `qrexec-client-vm` (removed from the RPM at install). Env
   hooks `BSH_FAKE_CAPTURE=<path>` / `BSH_FAKE_TAMPER=short-n` drive the
-  bootstrap lane (L3/L2).
+  bootstrap lane (L3/L2); the scripted-peer hooks `BSH_FAKE_SCRIPT=<path>`
+  (plus `_CAPTURE`, `_EXIT`, `_QUIET`, `_HOLD`, `_DONE`) speak a fixed
+  script as "the remote" and capture the master's writes (the protocol
+  matrix's master-side driver).
 
 ## Testing quirks
 
 - Drivers use the `qrsh` binary cargo built for the same test run
   (`CARGO_BIN_EXE_qrsh`) — no pre-build step needed for local suites.
-- Journal assertions (journalctl-based) report **SKIP**, never fail, when the
-  journal is unreadable; same for the Qubes matrix without a host.
+- Log assertions read the run's own datagrams through a private tap the
+  harness points `QRSH_LOG_SOCK` at (main spec §4.8) — always readable,
+  so a missing marker is a real failure. The Qubes matrix's in-VM journal
+  audit reports **SKIP**, never fail, when that journal is unreadable;
+  the matrix skips without a host.
 - Per-case watchdog in the driver: 30 s — it guards the driver against
   hang-regressions, it is not a session-speed bound.
 

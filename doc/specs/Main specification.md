@@ -399,7 +399,7 @@ One binary, one `main`. Sequence on entry:
    * the role's syslog crash pair, unconditional — the crash is an error-class
      event, not a debug one — `unhandled exception in the main loop`
      and `traceback: <payload>` on the role's ident;
-   * exit **1** through the single status point.
+   * exit **124** through the single status point.
 
 The role is recomputed from argv by the catch-all (the unwind happened
 inside or around dispatch; the role is always knowable from argv alone).
@@ -500,7 +500,7 @@ spawn report (§3.4) — **not** part of the frame lane (§3.5):
    Each position's lane-fault class — a closed lane (EOF, a write
    failure), a wrong code byte — settles by the proxy-death report
    below (item 3) with a context naming the position and the lane
-   state; only a genuine EIO settles on its own line (code 1).  The
+   state; only a genuine EIO settles on its own line (code 124).  The
    delivery position alone scrapes the §3.2.3 residue first (item
    3) — the one position where it is readable.
 3. **The proxy-death report:** any pre-session lane failure — a
@@ -521,7 +521,7 @@ spawn report (§3.4) — **not** part of the frame lane (§3.5):
    frame / sending the exec request / receiving the exec reply*) or
    a wrong frame (*readiness frame read failed: … / exec reply read
    failed: …*).  A genuine EIO at either read position keeps its own
-   line (code 1).  The §3.2.3 residue is scraped at exactly one
+   line (code 124).  The §3.2.3 residue is scraped at exactly one
    position before this settlement — the delivery write, the only
    one where it is readable whole (the partial-delivery race parks
    it with nothing read off the lane yet): a complete residue
@@ -1158,7 +1158,7 @@ point, before `exit`:
   `WIFEXITED` → the exit code itself; `WIFSIGNALED` →
   **`128 + signum`** (the shell convention; the raw value is never
   surfaced, `256 − signum` is never produced, and a conversion past
-  255 folds to the defensive **124**). The disagreement case — a death
+  255 folds to **1** (defensive)). The disagreement case — a death
   wake with no waitable status — settles to **124** at the loop sites
   (P5/P17), upstream of this point.
 
@@ -1299,7 +1299,7 @@ process exit.
 | `/proc/<pid>/cmdline` | `qrsh -s [-d]` — the session command is **invisible to any `ps`** (in-channel, §3.3) | gone | enforced: §5.5 |
 | `/proc/<pid>/exe`, `/proc/<pid>/fd/3` | unlinked inode, `(deleted)` to any path-following viewer | gone | recorded: known per design; no exposure route |
 | `/proc/<pid>/environ` | the service + template environment; the script reads nothing from it that could steer it (§3.2.2) | gone | recorded, no action |
-| journal/syslog on the VM | the remote ident's line set of §4.8 — the info/error lines on the default path; the debug superset under `-d` | the same set the run produced, nothing else | **enforced**: §5.5 journal-set diff (asserted on content: the default window carries the default-path set; the `-d` window carries the superset) |
+| journal/syslog on the VM | the remote ident's line set of §4.8 — the info/error lines on the default path; the debug superset under `-d` | the same set the run produced, nothing else | **enforced**: §5.5 log-set assertion (asserted on content: the default window carries the default-path set; the `-d` window carries the superset) |
 | kernel/dmesg, audit(8) | nothing notable; audit policy is a sysadmin choice | same | out of scope, recorded |
 | qrexec side-records | `qubes.VMShell` service invocations on the calling side (pre-existing admin-visible class) | pre-existing | out of scope, recorded |
 | User-command descendants | the orphans at session end — the documented no-`killpg` case (§4.6) | the orphaned tail / sleeper, etc. | **excluded** by design: what the *user's* command leaves behind is the user's, not the session's artifacts |

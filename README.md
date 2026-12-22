@@ -7,7 +7,7 @@ Qubes RPC service to provide an *interactive* session with a shell interpreter
 
 The program builds as a single statically linked binary: at session start it
 streams a copy of itself over the channel to the called VM (length-verified
-before anything runs, so nothing is ever installed on the called side.  The
+before anything runs, so nothing is ever installed on the called side.
 
 `qrsh` and the other programs in this toolkit that
 depend on it, can be used to run operations from one VM to another,
@@ -80,9 +80,10 @@ same pipe semantics as a local pipeline.
 qrsh -d <vmname> command-to-run [arguments...]
 ```
 
-Spawns the `command-to-run` on the `vmname`, interactively, printing
-communication channel interaction behavior into the standard error of
-the invoker, and into the root journal of the `vmname`.
+Spawns the `command-to-run` on the `vmname`, interactively, with debug
+logging of the communication channel interaction behavior: the debug
+lines go to syslog on each side — the invoker's (`qrsh.master`) and
+the `vmname`'s root journal (`qrsh.remote`).
 
 Fairly simple:
 
@@ -101,14 +102,22 @@ qrsh vmname hostname
 should give you the host name of the VM `vmname`.
 
 The rsync manpage documents the use of a special form of rsh to connect
-to remote hosts -- this option can be used with `qrsh`
+to remote hosts -- rsync's `--rsh` option can be used with `qrsh`
 to run rsync against other VMs as if they were normal SSH hosts.
+
+Exit codes
+----------
+
+The session exits with the remote command's own status, as `ssh`
+does; `qrsh`'s own failures settle on reserved codes (**126** is
+the Qubes policy refusing the call).  The full list:
+`doc/specs/Exit codes.md`.
 
 Enabling qrsh access to dom0
 ----------------------------------------
 
 `dom0` needs its `qubes.VMShell` service activated.  As `root` in `dom0`,
-create a file `/etc/qubes-rpc/qubes.VMshell` with mode `0755` and make
+create a file `/etc/qubes-rpc/qubes.VMShell` with mode `0755` and make
 sure its contents say `/bin/bash`.
 
 You will then create a file `/etc/qubes/policy.d/80-qrsh.policy`
