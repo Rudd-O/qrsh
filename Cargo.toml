@@ -15,7 +15,7 @@ name = "qrsh"
 version = "0.1.0"
 edition = "2021"
 description = "Remote shell execution for Qubes OS — one binary, master and remote roles"
-license = "LGPL-2.0-or-later"
+license = "GPL-3.0-only"
 
 [dependencies]
 libc = "0.2"   # the one dependency; the build fixes it (Cargo.lock: 0.2.174)

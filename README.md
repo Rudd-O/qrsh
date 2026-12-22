@@ -138,5 +138,7 @@ on what that implies.
 License
 -------
 
-This code is available to you under the terms of the GNU LGPL version 2
-or later.  The license terms are available on the FSF's Web site.
+This code is available to you under the terms of the GNU General
+Public License version 3 only.  The license terms are available in
+the COPYING file at the root of the project, and on the FSF's Web
+site.

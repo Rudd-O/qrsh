@@ -10,7 +10,7 @@ Version:        0.1.0
 Release:        %{mybuildnumber}%{?dist}
 Summary:        Inter-VM program execution for Qubes OS AppVMs and StandaloneVMs
 
-License:        LGPL-2.0-or-later
+License:        GPL-3.0-only
 URL:            https://github.com/Rudd-O/qrsh
 Source0:        https://github.com/Rudd-O/%{name}/archive/%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
@@ -55,6 +55,7 @@ ln -s qrsh %{buildroot}%{_bindir}/bombshell-client
 %cargo_test
 
 %files
+%license COPYING
 %attr(0755, root, root) %{_bindir}/qrsh
 %doc README.md
 
@@ -62,6 +63,9 @@ ln -s qrsh %{buildroot}%{_bindir}/bombshell-client
 %{_bindir}/bombshell-client
 
 %changelog
+* Tue Dec 22 2026 Manuel Amador (Rudd-O) <rudd-o@rudd-o.com> - 0.1.0-%{mybuildnumber}
+- Relicense from LGPL-2.0-or-later to GPL-3.0-only; add COPYING.
+
 * Tue Dec 22 2026 Manuel Amador (Rudd-O) <rudd-o@rudd-o.com> - 0.1.0-%{mybuildnumber}
 - Add qrsh-bombshell-client subpackage providing a bombshell-client symlink
   to qrsh; obsoletes ansible-qubes.
