@@ -757,14 +757,27 @@ pub fn sigpipe_default() {
 }
 
 /// Invariant: the syslog datagram socket of the log emu (one per
-/// process, best-effort): a `AF_UNIX` dgram socket connected to
+/// process, best-effort): an `AF_UNIX` dgram socket connected to
 /// `/dev/log`, with the `journald` socket as the fallback candidate.
-/// Non-blocking for the write, `CLOEXEC` so no grand-child inherits
-/// the lane.  `None` when neither candidate can be reached — logging
-/// is then simply closed, never a failure surface (section 4.10.2).
+/// `QRSH_LOG_SOCK` — set by the test harness, or an operator — points
+/// the emu at a dgram socket the caller owns and listens on instead.
+/// The override is exclusive: when it is set the dgrams go to that
+/// socket alone and never to `/dev/log`, so a redirected run stays
+/// private and out of the journal, and an override that cannot be
+/// reached closes logging rather than falling back (section 4.10.2).
+/// Unset means the two production candidates.  Non-blocking for the
+/// write, `CLOEXEC` so no grand-child inherits the lane.  `None` when
+/// the chosen socket cannot be reached — logging is then simply closed,
+/// never a failure surface.
 pub fn syslog_dgram() -> Option<RawFd> {
-    const CANDIDATES: &[&str] = &["/dev/log", "/run/systemd/journal/syslog"];
-    for cand in CANDIDATES {
+    let candidates: Vec<String> = match std::env::var_os("QRSH_LOG_SOCK") {
+        Some(p) => vec![p.to_string_lossy().into_owned()],
+        None => vec![
+            "/dev/log".to_string(),
+            "/run/systemd/journal/syslog".to_string(),
+        ],
+    };
+    for cand in &candidates {
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             continue;

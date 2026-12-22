@@ -16,8 +16,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 use common::{
-    binary, fake_lane, harvest, kill_pid, now_wall, run_master, s, scavenge_cmdline, start_master,
-    status_code, wait_journal_lines_for, wait_proxy_chain, Master, IDENT_REMOTE,
+    binary, fake_lane, harvest, kill_pid, LogTap, run_master, s, scavenge_cmdline, start_master,
+    status_code, wait_proxy_chain, Master, IDENT_REMOTE,
 };
 
 fn lane() -> std::path::PathBuf {
@@ -133,14 +133,16 @@ fn m2_keyboard_ctrl_d() {
 #[test]
 fn m3_proxy_kill_137() {
     let lane = lane();
-    let t0 = now_wall();
+    // the private syslog tap: the remote's `Started` line lands here,
+    // not the journal, so the kill syncs in a journal-less chroot too
+    let mut tap = LogTap::new("m3");
     let mut m = start_master(
         Some(&lane),
         &[binary().to_string()],
         &[],
         "fakevm",
         &["bash", "-c", "sleep 300"],
-        &[],
+        &[tap.env_pair()],
         None,
         true, // keep_stdin_open
     );
@@ -149,8 +151,8 @@ fn m3_proxy_kill_137() {
     // and the fixed `Started <cmd>` line leaves after that frame
     // (the remote's fixed order).  A kill that lands before the
     // frame would settle 125 (the confirmation-phase EOF), not 137 —
-    // so the kill waits for this remote's own Started line, scoped
-    // by its pid (concurrent runs run the identical command)
+    // so the kill waits for this remote's own Started line on the
+    // tap (private to this run, so no pid scoping is needed)
     let proxy = match wait_proxy_chain(m.pid(), 2, s(10.0)) {
         Some(p) => p,
         None => {
@@ -163,25 +165,16 @@ fn m3_proxy_kill_137() {
             );
         }
     };
-    match wait_journal_lines_for(
-        proxy,
-        IDENT_REMOTE,
-        t0,
-        t0 + 30.0,
-        s(15.0),
-        "remote: Started bash -c 'sleep 300'",
-    ) {
-        Some(_) => {}
-        None => {
-            let (rc, _out, err) =
-                harvest(&mut m, Duration::from_secs(15)).expect("M3: harvest regressed to a hang");
-            panic!(
-                "M3 proxy-kill-137: the remote never confirmed within 15 s \
-                 (the journal is unreadable, or the confirmation never left; lane={} rc={rc} err={})",
-                lane.display(),
-                String::from_utf8_lossy(&err)
-            );
-        }
+    let confirm = tap.wait_for(IDENT_REMOTE, "remote: Started bash -c 'sleep 300'", s(15.0));
+    if !confirm.hit {
+        let (rc, _out, err) =
+            harvest(&mut m, Duration::from_secs(15)).expect("M3: harvest regressed to a hang");
+        panic!(
+            "M3 proxy-kill-137: the remote never confirmed within 15 s \
+             (the Started line never reached the tap; lane={} rc={rc} err={})",
+            lane.display(),
+            String::from_utf8_lossy(&err)
+        );
     }
     kill_pid(proxy, libc::SIGKILL); // who crashed: the proxy itself
     let t0 = Instant::now();

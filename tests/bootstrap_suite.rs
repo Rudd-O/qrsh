@@ -10,14 +10,14 @@
 //! ONE sequential test: L1's window judgments read machine-global
 //! state, so the flights run in order inside this test.  Concurrent
 //! `make test` runs overlap freely — every global read is scoped to
-//! this run: the journal wait on this run's remote pid (the `[pid]:`
-//! tag in every line), the residue scan on this run's lane in the
-//! process env, the snapshot on the `.bsh` staging namespace judged
-//! on persistence (a concurrent run's millisecond helper dir can
-//! straddle at most one snapshot) and on the flight's own window (a
-//! concurrent run's by-design tamper residue is born seconds away
-//! from this flight), and `sweep_bsh_residue` never touches a dir a
-//! live flight holds.
+//! this run: the tap capture of this run's remote lines (the
+//! private `QRSH_LOG_SOCK` tap each flight owns), the residue scan
+//! on this run's lane in the process env, the snapshot on the `.bsh`
+//! staging namespace judged on persistence (a concurrent run's
+//! millisecond helper dir can straddle at most one snapshot) and on
+//! the flight's own window (a concurrent run's by-design tamper
+//! residue is born seconds away from this flight), and
+//! `sweep_bsh_residue` never touches a dir a live flight holds.
 //!
 //!   L1  baseline: `bash -c 'echo L1; sleep 1; exit 7'` — master rc 7,
 //!       stream-#0 carries `L1\n`; the no-trace snapshot diff under
@@ -27,19 +27,19 @@
 //!       persistence; mid-session the remote's /proc/<pid>/exe reads
 //!       `(deleted)` (fileless, wire spec section 3.2); the 1 s
 //!       flight keeps the remote observable under /proc mid-session,
-//!       and the session ends with exactly the default-path journal
-//!       set over its own window
+//!       and the session ends with exactly the default-path log
+//!       set on its private tap
 //!   L2  lane-level short-N tamper (BSH_FAKE_TAMPER=short-n): the
 //!       length row must fire — 125, empty out/err
 //!   L3  the frozen-line shape assertion (section 5.5): BSH_FAKE_CAPTURE
 //!       records the helper's consumed logical line; byte-exact vs a
 //!       harness re-render of the wire spec section 3.2.2 template
 //!
-//! The journal assertions SKIP (never fail) when the journal is
-//! unreadable from the test user at all (section 5.5's self-test: the
-//! remote role runs on the test machine, so its syslog lines land in
-//! the local journal under the same ident; the hard enforcement stays
-//! with the in-VM run).
+//! The log assertions read the run's own private syslog taps: the
+//! harness points `QRSH_LOG_SOCK` at a dgram socket each flight
+//! owns (section 5.5), so they never depend on the machine journal
+//! and run identically in a journal-less chroot; the in-VM journal-
+//! set enforcement stays with the Qubes run.
 
 mod common;
 
@@ -49,8 +49,7 @@ use std::process::Command;
 
 use common::{
     cmdline_of, fake_lane, harvest, now_wall, proc_alive, run_master, s, scavenge_cmdline,
-    start_master, uid, wait_journal_lines, wait_journal_lines_for, wait_remote_ready,
-    IDENT_REMOTE,
+    start_master, uid, wait_remote_ready, LogTap, IDENT_REMOTE,
 };
 
 // ------------------------------------------------------------------
@@ -242,13 +241,15 @@ fn bootstrap_sandbox_and_audit() {
     // --- L1: the baseline session (default path — the zero-trace run) ---
     let snap_pre = bsh_snapshot();
     let t0 = now_wall();
+    // L1's private tap: its remote lines are the audit's evidence
+    let mut tap1 = LogTap::new("l1");
     let mut m = start_master(
         Some(&lane),
         &[common::binary().to_string()],
         &[],
         "fakevm",
         &["bash", "-c", "echo L1; sleep 1; exit 7"],
-        &[],
+        &[tap1.env_pair()],
         None,
         false,
     );
@@ -362,13 +363,15 @@ fn bootstrap_sandbox_and_audit() {
     let _ = fs::create_dir_all(&cap_dir);
     let cap = format!("{}/frozen-line.txt", cap_dir.to_str().expect("utf-8 path"));
     let _ = fs::remove_file(&cap);
-    let (rc, _out, _err, l3_t0, l3_t1) = run_master(
+    // L3's private tap: its -d remote lines are the audit's superset
+    let mut tap3 = LogTap::new("l3");
+    let (rc, _out, _err, _l3_t0, _l3_t1) = run_master(
         None,
         Some(&lane),
         &["-d"],
         "fakevm",
         &["true"],
-        &[("BSH_FAKE_CAPTURE", cap.as_str())],
+        &[("BSH_FAKE_CAPTURE", cap.as_str()), tap3.env_pair()],
         s(60.0),
     );
     let frozen = fs::read(&cap);
@@ -460,85 +463,44 @@ fn bootstrap_sandbox_and_audit() {
         }
     }
 
-    // --- section 5.5: the journal audit over the wall-time windows ---
-    // concurrent runs emit the identical default-path line set, so
-    // L1's wait is scoped to this run's remote pid (the `[pid]:` tag
-    // in every line); the unscoped wait only runs when the remote
-    // was never observed (the failure path)
-    let got_pid = got.as_ref().map(|(pid, _)| *pid);
-    let j_l1_raw = match got_pid {
-        Some(pid) => wait_journal_lines_for(
-            pid,
-            IDENT_REMOTE,
-            t0,
-            t1 + 3.0,
-            s(20.0),
-            "child exited, status 7",
-        ),
-        None => wait_journal_lines(IDENT_REMOTE, t0, t1 + 3.0, s(20.0), Some("child exited, status 7"), 1),
-    };
-    let j_l3 = wait_journal_lines(
-        IDENT_REMOTE,
-        l3_t0,
-        l3_t1 + 3.0,
-        s(20.0),
-        Some("child exited"),
-        1,
+    // --- section 5.5: the log audit over the private tap captures ---
+    // each flight logged to its own tap (QRSH_LOG_SOCK), so the ident
+    // filter isolates this run's remote lines and there is no machine
+    // journal to read and no 'unreadable' class to skip on.  The read
+    // waits for the run's closing line instead of draining once: a
+    // dgram can land a moment after the master returns, and a one-shot
+    // drain with no margin was seen to come up empty under build load
+    let j_l1 = tap1.wait_for(IDENT_REMOTE, "child exited, status 7", s(20.0)).lines;
+    let j_l3 = tap3.wait_for(IDENT_REMOTE, "child exited", s(20.0)).lines;
+    rows.add(
+        "tap-visibility-self-test",
+        !j_l3.is_empty(),
+        format!("{} remote lines in the -d window", j_l3.len()),
     );
-    let j_l1 = match (&j_l1_raw, got_pid) {
-        (Some(lines), Some(pid)) => Some(
-            lines
-                .iter()
-                .filter(|l| l.contains(&format!("[{pid}]:")))
-                .cloned()
-                .collect(),
+    // section 4.10.2/4.8: the default-path remote log carries the
+    // line set and nothing else — exactly the three info lines
+    let has = |frag: &str, lines: &[String]| lines.iter().any(|l| l.contains(frag));
+    let l1_word = r"bash -c 'echo L1; sleep 1; exit 7'";
+    let default_set = j_l1.len() == 3
+        && has("remote: Started with arguments: -s", &j_l1)
+        && has(&format!("remote: Started {l1_word}"), &j_l1)
+        && has("child exited, status 7", &j_l1)
+        && !has("Received command", &j_l1)
+        && !has("-s -d", &j_l1);
+    rows.add(
+        "default-window-default-set",
+        default_set,
+        format!(
+            "{} remote lines in L1's default window: {:?}",
+            j_l1.len(),
+            j_l1.iter().take(3).collect::<Vec<_>>()
         ),
-        (cur, _) => cur.clone(),
-    };
-    if j_l1.is_none() || j_l3.is_none() {
-        // the journal is not queryable from the test user at all:
-        // report SKIP, never fail (section 5.5)
-        for n in [
-            "journal-visibility-self-test",
-            "default-window-default-set",
-            "debug-window-nonzero-remote-lines",
-        ] {
-            rows.add(n, true, "SKIP journal unreadable".to_string());
-        }
-    } else {
-        let j_l1 = j_l1.unwrap();
-        let j_l3 = j_l3.unwrap();
-        rows.add(
-            "journal-visibility-self-test",
-            !j_l3.is_empty(),
-            format!("{} remote lines in the -d window", j_l3.len()),
-        );
-        // section 4.10.2/4.8: the default-path remote journal
-        // carries the line set and nothing else — exactly the three
-        // info lines
-        let has = |frag: &str, lines: &[String]| lines.iter().any(|l| l.contains(frag));
-        let l1_word = r"bash -c 'echo L1; sleep 1; exit 7'";
-        let default_set = j_l1.len() == 3
-            && has("remote: Started with arguments: -s", &j_l1)
-            && has(&format!("remote: Started {l1_word}"), &j_l1)
-            && has("child exited, status 7", &j_l1)
-            && !has("Received command", &j_l1)
-            && !has("-s -d", &j_l1);
-        rows.add(
-            "default-window-default-set",
-            default_set,
-            format!(
-                "{} remote lines in L1's default window: {:?}",
-                j_l1.len(),
-                j_l1.iter().take(3).collect::<Vec<_>>()
-            ),
-        );
-        rows.add(
-            "debug-window-nonzero-remote-lines",
-            !j_l3.is_empty(),
-            format!("{} remote lines in the -d window", j_l3.len()),
-        );
-    }
+    );
+    rows.add(
+        "debug-window-nonzero-remote-lines",
+        !j_l3.is_empty(),
+        format!("{} remote lines in the -d window", j_l3.len()),
+    );
 
     // --- section 5.5: process residue after all flights ---
     // scoped to THIS run: a survivor must carry this run's fake lane

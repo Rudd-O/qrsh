@@ -22,7 +22,12 @@
 //!     (section 4.8);
 //!   * if the syslog socket cannot be opened the lines vanish
 //!     silently — logging must never be a failure surface for the
-//!     session.
+//!     session;
+//!   * the socket is `/dev/log` (journald fallback), or the one
+//!     `QRSH_LOG_SOCK` names when set — the exclusive override of
+//!     `procx::syslog_dgram` (section 4.8), which the test harness
+//!     points at a private tap so a run stays out of the journal
+//!     (section 5.5).
 //!
 //! UTF-8 is composed once here (the lossy composition point):
 //! argv and then the carrier can hold anything; the datagram

@@ -1184,6 +1184,14 @@ suffix (`master`/`remote`) — journal filters key on
   the write, CLOEXEC so no grand-child inherits it. If it cannot be
   opened, or a send fails, the lines vanish silently — **logging never
   is a failure surface for the session**.
+* **Socket override** — `QRSH_LOG_SOCK`, when set, names the one
+  dgram socket the role connects to instead of the two production
+  candidates: the override is exclusive (the datagrams go to that
+  socket alone and never to `/dev/log`), and an override that cannot
+  be reached closes logging rather than falling back. The test harness
+  sets it to a private tap, so a run's syslog lines stay out of the
+  machine journal (§5.5); an operator may set it to redirect a role's
+  log privately. Per-process: each role reads its own environment.
 * **Priority** — facility `user`; `info` (6), `debug` (7), `err` (3).
 * **Emission (normative):** on **both** roles the `info` and `error`
   lines fire on the default path; the `debug` lines fire only under
@@ -1548,13 +1556,18 @@ unsafe blocks                  all in src/procx.rs (containment)
     command tail; trailing ` sh`/` sh -d`; total ≤ 4 KiB; shell-sanity
     clean; and byte-exact recomputation from the template constant.
 * **The no-trace audit** — after any session: the filesystem snapshot
-  diff is empty, and the journal assertion over the run window — the
+  diff is empty, and the log-set assertion over the run window — the
   remote ident returns **exactly** the default-path line set (content-
   checked, not absence-counted; the refusal window carries the error
-  line instead), and the full superset under `-d`; the only process
+  line instead), and the full superset under `-d`. The local suites
+  capture the syslog datagrams through a private tap the harness
+  points `QRSH_LOG_SOCK` at (§4.8), so the assertion reads the run's
+  own datagrams and never the machine journal; the only process
   survivors allowed are the user-command orphans the no-`killpg` clause
-  documents (§4.6). Where the journal is not readable from the test
-  user, the audit reports **SKIP** — never fail.
+  documents (§4.6). In the Qubes matrix the remote's lines come from
+  the VM's journal over the session; where that journal is not
+  readable from the session user, the audit reports **SKIP** — never
+  fail.
 * **The Qubes matrix** (requires `QUBES_TEST_VM`; without a host it
   skips, never fails) — the full master → proxy → remote → child chain
   against a real, disposable or expendable domain, rows T8–T17: the
@@ -1581,7 +1594,7 @@ unsafe blocks                  all in src/procx.rs (containment)
   `(deleted)` assertion and the post-session diff), L2 (the length
   negative, 125), L3 (the shape).
 * **No-trace:** the audit green, both the local-sandbox post-check and
-  the Qubes run, with the journal-set assertions in both directions
+  the Qubes run, with the log-set assertions in both directions
   (default window ↔ default-path set; `-d` window ↔ superset), content-
   checked.
 * **Qubes matrix:** the full matrix green — the incident and the

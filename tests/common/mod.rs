@@ -3,7 +3,8 @@
 //!
 //! Same wire codec as the crate itself (wire spec section 3.3/3.4/3.5), the
 //! same per-case margins, and the same observation
-//! conventions: raw /proc scans, wall-time journal windows, the
+//! conventions: raw /proc scans, the private syslog tap (dgram
+//! capture off `QRSH_LOG_SOCK`), the
 //! ephemeral-tree filesystem snapshot.  The remote-role harness
 //! speaks the wire spec section 3.3 handshake on its own pipes and rides the
 //! action schedule over the channel in one poll-bounded loop; the
@@ -12,9 +13,10 @@
 //!
 //! Driver I/O mirrors the crate's own single-threaded shape: one
 //! poll(2) per wake on the channel path, no time-bound tricks beyond
-//! the case watchdogs, no thread-per-socket machinery of its own
-//! (the two small drainers below keep the master's own output pipes
-//! flowing while the case thread judges the chain).
+//! the case watchdogs, no thread-per-socket machinery on the channel
+//! path (the two small drainers below keep the master's own output
+//! pipes flowing while the case thread judges the chain; the tap's
+//! receiver thread is observation-side, section 5.5).
 //!
 //! `dead_code` is allowed for the whole module: the six suites each
 //! compile this toolbox and each drives only its own slice of it, so
@@ -30,6 +32,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -61,7 +64,8 @@ pub fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Wall seconds since the UNIX epoch (the journal-window clock).
+/// Wall seconds since the UNIX epoch (the wall-time window clock:
+/// the in-VM journal windows and the snapshot windows).
 pub fn now_wall() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -172,6 +176,10 @@ pub fn env_for(lane: Option<&Path>, extra: &[(&str, &str)]) -> Vec<(String, Stri
     }
     for (k, value) in extra {
         v.push((k.to_string(), value.to_string()));
+    }
+    // the default tap unless the caller named one (the audit override)
+    if let Some(pair) = default_tap_env(extra) {
+        v.push(pair);
     }
     v
 }
@@ -515,11 +523,12 @@ pub fn wait_proxy_chain(master_pid: u32, levels: usize, deadline: Duration) -> O
 }
 
 // ------------------------------------------------------------------
-// section 5.5: the wall-time journal windows (local machine)
+// section 5.5: the wall-time stamps + the private syslog tap
 // ------------------------------------------------------------------
 
 /// The local wall date of a unix timestamp (host zone, whole
-/// seconds) — the journal window's time-argument format.
+/// seconds) — the in-VM journal window's time-argument format (the
+/// Qubes matrix's `vm_journal`; the local suites read their tap).
 pub fn wall_stamp(t: f64) -> String {
     let secs = t as i64;
     Command::new("date")
@@ -530,122 +539,254 @@ pub fn wall_stamp(t: f64) -> String {
         .unwrap_or_default()
 }
 
-fn run_capped(bin: &str, args: &[&str], timeout: Duration) -> Option<(i32, Vec<u8>)> {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let out_pipe = child.stdout.take()?;
-    let t = drain_into(out_pipe);
-    if !wait_exited(&mut child, timeout) {
-        let _ = t.join();
-        return None;
-    }
-    let status = child.wait().ok()?;
-    let out = t.join().ok().unwrap_or_default();
-    Some((status_code(&status), out))
+/// The private syslog tap of the local suites (section 5.5).  A tap
+/// binds one `AF_UNIX` dgram socket at a unique path under the temp
+/// dir and hands the path to the binary through `QRSH_LOG_SOCK` (the
+/// exclusive override of `procx::syslog_dgram`): every dgram the
+/// master and the remote emit lands here instead of `/dev/log`, so a
+/// run's syslog lines stay private to the run and never reach the
+/// machine journal.
+///
+/// A receiver thread owns the socket: it parks in `poll(2)` and the
+/// kernel wakes it the moment a dgram lands, so the pending queue
+/// stays near-empty and nothing is dropped.  This matters: on some
+/// build hosts the pending capacity of an `AF_UNIX` socket was
+/// observed to be as small as 11 dgrams (a systemd-nspawn build
+/// jail; the cap ignored `SO_RCVBUF`/`SO_SNDBUF` sizing), and the
+/// binary's send is non-blocking and drops silently on `EAGAIN`, so
+/// only a continuously draining receiver makes capture complete.
+/// `wait_for` reads the accumulated lines; `drain` is a synchronous
+/// sweep for callers that want a strict cut.  `Drop` wakes the
+/// thread, joins it, closes the socket, unlinks the path.
+pub struct LogTap {
+    path: PathBuf,
+    fd: libc::c_int,
+    wake_r: libc::c_int,
+    wake_w: libc::c_int,
+    lines: Arc<Mutex<Vec<String>>>,
+    rx: Option<thread::JoinHandle<()>>,
 }
 
-/// Lines of one SYSLOG_IDENTIFIER in a wall-time window.  None when
-/// the journal is not queryable at all (the SKIP class, section 5.5:
-/// report SKIP, never fail, when it is unreadable from the test user;
-/// the hard enforcement stays with the in-VM run).
-pub fn journal_lines(ident: &str, since: f64, until: f64) -> Option<Vec<String>> {
-    let since = wall_stamp(since);
-    let until = wall_stamp(until);
-    let (rc, out) = run_capped(
-        "journalctl",
-        &[
-            "-t",
-            ident,
-            "--since",
-            since.as_str(),
-            "--until",
-            until.as_str(),
-            "--no-pager",
-            "-q",
-            "-o",
-            "short",
-        ],
-        Duration::from_secs(25),
-    )?;
-    if rc != 0 {
-        return None;
-    }
-    Some(
-        String::from_utf8_lossy(&out)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(String::from)
-            .collect(),
-    )
+/// The outcome of a tap wait: the ident's captured lines at the
+/// deadline, and whether the marker arrived (`hit`).  The tap is
+/// private to one flight, so there is no 'unreadable' class — a miss
+/// is a real absence the caller judges.
+pub struct TapWait {
+    pub lines: Vec<String>,
+    pub hit: bool,
 }
 
-/// `journal_lines` retried over a bounded grace: the window is judged
-/// by wall time, but it can be judged before it settles (journald may
-/// be a short flush behind the session's last dgram, and a later
-/// flight's -d lines can leak into the padded window when the guard
-/// loses the load race), so the window must settle before it is
-/// trusted.  None is preserved as the unreadable class (the documented
-/// SKIP path); a window lacking the marker at the deadline is
-/// returned as-is, so a genuinely incomplete set fails exactly as it
-/// would without the grace.
-pub fn wait_journal_lines(
-    ident: &str,
-    since: f64,
-    until: f64,
-    deadline: Duration,
-    marker: Option<&str>,
-    min_count: usize,
-) -> Option<Vec<String>> {
-    let end = Instant::now() + deadline;
-    loop {
-        let cur = journal_lines(ident, since, until);
-        let settled = match &cur {
-            None => {
-                return None;
-            }
-            Some(lines) => {
-                let marker_hit = marker.map_or(false, |m| lines.iter().any(|l| l.contains(m)));
-                marker_hit || lines.len() >= min_count
-            }
-        };
-        if settled || Instant::now() >= end {
-            return cur;
+impl LogTap {
+    /// Bind a tap at a unique path; `tag` keeps the concurrent taps
+    /// of one test binary distinct.  A bind failure is a harness
+    /// fault, so it panics rather than skipping.
+    pub fn new(tag: &str) -> LogTap {
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "qrsh-tap-{}-{}-{}.sock",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = fs::remove_file(&path); // a stale socket of a prior run
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "LogTap: socket() failed");
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as u16;
+        let bytes = path.to_str().expect("tap path is utf-8").as_bytes();
+        assert!(bytes.len() < addr.sun_path.len(), "LogTap: path too long");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
         }
-        thread::sleep(Duration::from_millis(500));
+        let ok = unsafe {
+            libc::bind(
+                fd,
+                std::ptr::from_ref(&addr) as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(ok, 0, "LogTap: bind() failed at {}", path.display());
+        // The receiver thread parks on the socket in poll(2); a pipe
+        // carries the drop signal (the thread exits when the pipe's
+        // read end becomes readable).
+        let mut wake = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe(wake.as_mut_ptr()) },
+            0,
+            "LogTap: pipe() failed"
+        );
+        let (wake_r, wake_w) = (wake[0], wake[1]);
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let rx_lines = Arc::clone(&lines);
+        let rx = thread::spawn(move || {
+            let mut fds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_r,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if n < 0 {
+                    // EINTR only: retry; anything else ends the tap.
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if fds[1].revents != 0 {
+                    break; // the drop signal
+                }
+                if fds[0].revents != 0 {
+                    // Move every pending dgram; stop at EAGAIN.
+                    loop {
+                        let n = unsafe {
+                            libc::recv(
+                                fd,
+                                buf.as_mut_ptr().cast::<libc::c_void>(),
+                                buf.len(),
+                                libc::MSG_DONTWAIT,
+                            )
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                        let line = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
+                        if let Ok(mut got) = rx_lines.lock() {
+                            got.push(line);
+                        }
+                    }
+                }
+            }
+        });
+        LogTap {
+            path,
+            fd,
+            wake_r,
+            wake_w,
+            lines,
+            rx: Some(rx),
+        }
+    }
+
+    /// The socket path — the value `QRSH_LOG_SOCK` must carry.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The env pair that points a qrsh process at this tap.
+    pub fn env_pair(&self) -> (&'static str, &str) {
+        ("QRSH_LOG_SOCK", self.path.to_str().expect("tap path is utf-8"))
+    }
+
+    /// Sweep the kernel queue directly into the captured lines.  The
+    /// receiver thread already does this continuously, so the sweep
+    /// normally finds an empty queue; it stays as the synchronous
+    /// "everything so far has landed" cut for callers that want one.
+    pub fn drain(&mut self) {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe {
+                libc::recv(
+                    self.fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            if let Ok(mut got) = self.lines.lock() {
+                got.push(String::from_utf8_lossy(&buf[..n as usize]).into_owned());
+            }
+        }
+    }
+
+    /// Poll until one line carries both `ident` and `marker`, or the
+    /// deadline passes; returns the ident's lines and `hit`.  The wait
+    /// is the point: the dgrams can land a moment after the session's
+    /// master returns, so a caller must not assume a single drain has
+    /// them — this polls until the marker shows (M3 and the bootstrap
+    /// audit both read this way).
+    pub fn wait_for(&mut self, ident: &str, marker: &str, deadline: Duration) -> TapWait {
+        let end = Instant::now() + deadline;
+        loop {
+            let hit = {
+                let lines = self.lines.lock().unwrap();
+                lines.iter().any(|l| l.contains(ident) && l.contains(marker))
+            };
+            if hit || Instant::now() >= end {
+                let lines = self
+                    .lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|l| l.contains(ident))
+                    .cloned()
+                    .collect();
+                return TapWait { lines, hit };
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
-/// `wait_journal_lines` scoped to one process's lines: concurrent
-/// runs emit identical marker lines (same command, same ident), so
-/// only the lines tagged `[pid]:` count as this run's evidence.
-pub fn wait_journal_lines_for(
-    pid: u32,
-    ident: &str,
-    since: f64,
-    until: f64,
-    deadline: Duration,
-    marker: &str,
-) -> Option<Vec<String>> {
-    let tag = format!("[{pid}]:");
-    let end = Instant::now() + deadline;
-    loop {
-        let cur = journal_lines(ident, since, until);
-        let settled = match &cur {
-            None => return None,
-            Some(lines) => lines
-                .iter()
-                .filter(|l| l.contains(&tag))
-                .any(|l| l.contains(marker)),
-        };
-        if settled || Instant::now() >= end {
-            return cur;
+impl Drop for LogTap {
+    fn drop(&mut self) {
+        if let Some(h) = self.rx.take() {
+            // Wake the receiver thread and join it before the fds it
+            // polls on go away.
+            let one = [1u8];
+            unsafe {
+                libc::write(self.wake_w, one.as_ptr().cast::<libc::c_void>(), 1);
+            }
+            let _ = h.join();
         }
-        thread::sleep(Duration::from_millis(500));
+        unsafe {
+            libc::close(self.fd);
+            libc::close(self.wake_r);
+            libc::close(self.wake_w);
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// The process-wide default tap: every master and remote spawn that
+/// does not name its own points `QRSH_LOG_SOCK` here, so no test
+/// dgram reaches `/dev/log` or the machine journal.  It is a sink the
+/// local audits never read (an audit creates a private tap per
+/// flight); it exists to keep the journal clean.  A static keeps the
+/// socket open for the whole binary; its receiver thread keeps the
+/// queue drained and the lines simply accumulate in memory.
+static DEFAULT_TAP: std::sync::OnceLock<LogTap> = std::sync::OnceLock::new();
+
+fn default_tap() -> &'static LogTap {
+    DEFAULT_TAP.get_or_init(|| LogTap::new("global"))
+}
+
+/// The default tap's env pair, unless `extra` already names a tap
+/// (the per-flight audit override wins).
+fn default_tap_env(extra: &[(&str, &str)]) -> Option<(String, String)> {
+    if extra.iter().any(|(k, _)| *k == "QRSH_LOG_SOCK") {
+        None
+    } else {
+        Some((
+            "QRSH_LOG_SOCK".to_string(),
+            default_tap().path.to_string_lossy().into_owned(),
+        ))
     }
 }
 
@@ -1179,9 +1320,16 @@ pub fn drive_remote(opts: DriveOpts) -> Result<DriveRes, String> {
     nonblock(&w_in);
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..]);
-    if let Some(env) = &opts.env {
-        c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    // the default tap unless the case named one (the audit override):
+    // the remote role's dgrams stay off `/dev/log` like the master's
+    let mut env: Vec<(String, String)> = opts.env.unwrap_or_default();
+    if !env.iter().any(|(k, _)| k == "QRSH_LOG_SOCK") {
+        env.push((
+            "QRSH_LOG_SOCK".to_string(),
+            default_tap().path.to_string_lossy().into_owned(),
+        ));
     }
+    c.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     // channel stdin:  us -> remote ;  channel stdout: remote -> us
     c.stdin(Stdio::from(r_in));
     c.stdout(Stdio::from(w_out));
