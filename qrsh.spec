@@ -12,9 +12,10 @@ Summary:        Inter-VM program execution for Qubes OS AppVMs and StandaloneVMs
 
 License:        LGPL-2.0-or-later
 URL:            https://github.com/Rudd-O/qrsh
-Source0:        https://github.com/Rudd-O/%{name}/archive/{%version}.tar.gz#/%{name}-%{version}.tar.gz
+Source0:        https://github.com/Rudd-O/%{name}/archive/%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 BuildRequires:  cargo-rpm-macros >= 24
+BuildRequires:  glibc-static
 
 %description
 This package lets you execute programs between VMs as if
