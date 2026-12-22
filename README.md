@@ -10,6 +10,8 @@ more than twice as fast and it has fewer on-system dependencies than the
 old program.  Like `bombshell-client`, at session start it streams a copy
 of itself over the qrexec channel to the called VM.  Unlike
 `bombshell-client`, this program is a single statically linked binary.
+A shim `bombshell-client` ships as a Fedora subpackage in this project
+(see below) which runs `qrsh` when `bombshell-client` is invoked.
 
 `qrsh` and the other programs in this toolkit that
 depend on it, can be used to run operations from one VM to another,
@@ -197,12 +199,18 @@ sudo dnf install rpm-build
 sudo dnf builddep qrsh.spec
 ```
 
-Then install the binary RPM (the `*.src.rpm` is the source package, for
-rebuilding rather than installing).  Move the built RPM into the target
+Then install the `qrsh` binary RPM (the `*.src.rpm` is the source package,
+for rebuilding rather than installing).  Move the built RPMs into the target
 qube where you'll install it, then run:
 
 ```sh
-sudo dnf install ./qrsh-*.x86_64.rpm
+sudo dnf install ./qrsh-<version>.x86_64.rpm
+```
+
+If you also need the `bombshell-client` shim, simply install its package:
+
+```sh
+sudo dnf install ./qrsh-bombshell-client-<version>.x86_64.rpm
 ```
 
 For a build isolated from your host — the way the project's CI builds —
